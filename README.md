@@ -29,3 +29,51 @@ Many reviewers offer free reviews, credits, or trials. Greptile lists a free Sta
 ## Submit your work
 
 Open a PR in your private working repository with your benchmark code, rerun instructions, coverage table, and a short report. Pick one result and take us from the commit and original review comment to the behavior you verified and the score you assigned. Explain one limitation that could change your conclusion. Give the hiring team read access to the PR and its evidence, and share the link through the application route for your role. [Proofline careers](https://proofline.sh/careers/)
+
+---
+
+## Benchmark Harness Architecture & Usage
+
+This repository includes a modular Python 3.10+ benchmarking harness (`benchmark/`) with programmatic ground-truth verification (`benchmark/case_verifier.py`), SQLite + raw-JSON persistence (`benchmark/storage.py`), isolated GitHub PR provisioning (`benchmark/github_provision.py`), provider adapters (`benchmark/providers/`), and strict denominator-aware scoring (`benchmark/scoring.py`, `benchmark/report.py`).
+
+### Quick Start (Local Verification & Tests)
+
+```sh
+python3 -m pip install -e ".[dev]"
+python3 -m pytest -v
+python3 -m benchmark.cli verify-cases
+python3 -m benchmark.cli providers
+```
+
+### Running Live Provider Benchmarks (Isolated Private Repos)
+
+1. Review the pre-registered evaluation rules in [Experiment Protocol](docs/protocol.md).
+2. Provision one isolated private repo per GitHub App reviewer (seeded strictly from `pilot/base`, never `main` or `cases/`):
+   ```sh
+   export GITHUB_TOKEN="<your-github-pat>"
+   python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-proofline
+   python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-coderabbit
+   python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-greptile
+   ```
+3. Install each GitHub App only on its own isolated repo, export `PROOFLINE_BENCH_REPO`, `CODERABBIT_BENCH_REPO`, `GREPTILE_BENCH_REPO` (or BYOK keys like `GROQ_API_KEY` / `OPENAI_API_KEY`), and run:
+   ```sh
+   python3 -m benchmark.cli run --run-id batch-01 --providers proofline,coderabbit,greptile --context code_only
+   python3 -m benchmark.cli run --run-id batch-01-snap --providers proofline,coderabbit,greptile --cases 04,05,06 --context with_snapshot
+   ```
+4. If interrupted, resume without duplicating completed pairs:
+   ```sh
+   python3 -m benchmark.cli resume --run-id batch-01
+   ```
+5. Load verified judgments and generate JSON, CSV, and Markdown reports:
+   ```sh
+   python3 -m benchmark.cli score --judgments results/judgments.json
+   python3 -m benchmark.cli report --providers proofline,coderabbit,greptile --context code_only
+   ```
+
+### Additional Documentation
+
+- [Pre-Registered Evaluation Protocol](docs/protocol.md)
+- [Adding Another Provider](docs/add_provider.md)
+- [Benchmark Report](docs/BENCHMARK_REPORT.md)
+- [PR Submission Template](docs/PR_DESCRIPTION.md)
+- [Two-Minute Video Script](docs/VIDEO_SCRIPT.md)

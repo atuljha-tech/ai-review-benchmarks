@@ -1,0 +1,138 @@
+"""Tests for persistence, webhook deduplication, interrupted-run recovery, and repeats."""
+
+from pathlib import Path
+
+from benchmark.models import (
+    AttemptStatus,
+    ContextMode,
+    ExtractedFinding,
+    IsolatedReviewInput,
+    ReviewAttempt,
+    RunKind,
+    make_idempotency_key,
+)
+from benchmark.providers.base import AttemptContext, ProviderReadiness, ReviewerProvider
+from benchmark.runner import execute_benchmark
+from benchmark.storage import BenchmarkStore
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class _FlakyOrQuotaProvider(ReviewerProvider):
+    integration_type = "test_stub"
+
+    def __init__(self, name: str, outcomes: dict[str, AttemptStatus]) -> None:
+        self.name = name
+        self.outcomes = outcomes
+        self.calls: list[str] = []
+
+    def check_readiness(self) -> ProviderReadiness:
+        return ProviderReadiness(self.name, True, self.integration_type, "ready")
+
+    def run_review(self, review_input: IsolatedReviewInput, ctx: AttemptContext) -> ReviewAttempt:
+        self.calls.append(review_input.case_id)
+        status = self.outcomes[review_input.case_id]
+        idem = make_idempotency_key(
+            self.name,
+            review_input.case_id,
+            review_input.base_sha,
+            review_input.head_sha,
+            review_input.context_mode,
+            ctx.run_kind,
+            ctx.repeat_index,
+        )
+        return ReviewAttempt(
+            attempt_id=f"att-{idem[:10]}",
+            idempotency_key=idem,
+            run_id=ctx.run_id,
+            provider=self.name,
+            case_id=review_input.case_id,
+            context_mode=review_input.context_mode,
+            base_sha=review_input.base_sha,
+            head_sha=review_input.head_sha,
+            pr_ref=f"test#{review_input.case_id}",
+            trigger="test",
+            provider_model_or_plan="test-v1",
+            run_kind=ctx.run_kind,
+            repeat_index=ctx.repeat_index,
+            retry_count=0,
+            started_at="2026-12-01T00:00:00Z",
+            completed_at="2026-12-01T00:00:01Z",
+            status=status,
+            raw_response={"case": review_input.case_id},
+            findings=[
+                ExtractedFinding("f1", "reports.py", 10, "high", "Bug", "Details")
+            ]
+            if status == AttemptStatus.COMPLETED
+            else [],
+        )
+
+
+def test_idempotent_upsert_and_resume_recovery(tmp_path: Path):
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    # Simulate interrupted run: case 01 completed, case 02 failed transiently, case 03 unattempted
+    prov_initial = _FlakyOrQuotaProvider(
+        "p1",
+        {"01": AttemptStatus.COMPLETED, "02": AttemptStatus.FAILED, "03": AttemptStatus.COMPLETED},
+    )
+    first = execute_benchmark(
+        repo_root=ROOT,
+        store=store,
+        run_id="run-1",
+        provider_names=["p1"],
+        case_ids=["01", "02"],
+        providers_override={"p1": prov_initial},
+    )
+    assert first.executed == 2
+    assert prov_initial.calls == ["01", "02"]
+
+    # Now resume with 01-03: 01 is skipped (already completed), 02 is retried, 03 is executed
+    prov_resume = _FlakyOrQuotaProvider(
+        "p1",
+        {"01": AttemptStatus.COMPLETED, "02": AttemptStatus.COMPLETED, "03": AttemptStatus.COMPLETED},
+    )
+    resumed = execute_benchmark(
+        repo_root=ROOT,
+        store=store,
+        run_id="run-1",
+        provider_names=["p1"],
+        case_ids=["01", "02", "03"],
+        providers_override={"p1": prov_resume},
+    )
+    assert resumed.skipped_existing == 1
+    assert resumed.executed == 2
+    assert prov_resume.calls == ["02", "03"]
+
+    # Explicit repeat run creates separate repeat_index=1 without overwriting primary
+    rep = execute_benchmark(
+        repo_root=ROOT,
+        store=store,
+        run_id="run-1-rep",
+        provider_names=["p1"],
+        case_ids=["01"],
+        repeat=True,
+        providers_override={"p1": prov_resume},
+    )
+    assert rep.executed == 1
+    all_att = store.list_attempts(provider="p1")
+    assert len([a for a in all_att if a.case_id == "01" and a.run_kind == RunKind.PRIMARY]) == 1
+    assert len([a for a in all_att if a.case_id == "01" and a.run_kind == RunKind.REPEAT]) == 1
+    assert Path(all_att[0].raw_response_path).exists()
+
+
+def test_quota_stop_halts_remaining_cases_for_provider(tmp_path: Path):
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    prov = _FlakyOrQuotaProvider(
+        "p_quota",
+        {"01": AttemptStatus.COMPLETED, "02": AttemptStatus.QUOTA_STOPPED, "03": AttemptStatus.COMPLETED},
+    )
+    summary = execute_benchmark(
+        repo_root=ROOT,
+        store=store,
+        run_id="run-q",
+        provider_names=["p_quota"],
+        case_ids=["01", "02", "03"],
+        providers_override={"p_quota": prov},
+    )
+    assert summary.quota_halted_providers == ["p_quota"]
+    assert prov.calls == ["01", "02"]
