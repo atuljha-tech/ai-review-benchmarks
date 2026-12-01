@@ -191,6 +191,15 @@ def build_isolated_input(
     return payload
 
 
+def find_forbidden_marker(text: str) -> str | None:
+    """Return the first forbidden benchmark marker found in text, or None."""
+    low = text.lower()
+    for marker in FORBIDDEN_PROMPT_MARKERS:
+        if marker.lower() in low:
+            return marker
+    return None
+
+
 def assert_no_leakage(payload: IsolatedReviewInput) -> None:
     """Guardrail verifying no benchmark rubric or hidden file leaked into reviewer input."""
     for filename in payload.base_files:
@@ -215,7 +224,6 @@ def assert_no_leakage(payload: IsolatedReviewInput) -> None:
         payload.head_sha,
         *payload.base_files.values(),
     ]
-    combined = "\n".join(fields).lower()
-    for marker in FORBIDDEN_PROMPT_MARKERS:
-        if marker.lower() in combined:
-            raise AssertionError(f"Forbidden benchmark marker leaked into prompt: {marker}")
+    marker = find_forbidden_marker("\n".join(fields))
+    if marker is not None:
+        raise AssertionError(f"Forbidden benchmark marker leaked into prompt: {marker}")

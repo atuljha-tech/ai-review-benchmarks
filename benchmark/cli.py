@@ -129,7 +129,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         provs = [p.strip() for p in args.providers.split(",") if p.strip()]
-        cids = [c.strip() for c in args.cases.split(",")] if args.cases else None
+        cids: list[str] | None = None
+        if args.cases is not None:
+            cids = [c.strip() for c in args.cases.split(",") if c.strip()]
+            if not cids:
+                print("No valid case IDs supplied to --cases.", file=sys.stderr)
+                return 1
         summary = execute_benchmark(
             repo_root=root,
             store=store,

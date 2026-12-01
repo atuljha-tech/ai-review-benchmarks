@@ -18,9 +18,9 @@ from benchmark.models import (
 )
 from benchmark.providers.github_pr import (
     GITHUB_APP_SPECS,
-    TERMINAL_REVIEW_STATES,
     extract_findings_from_github_payload,
     filter_github_items,
+    has_completed_terminal_review,
 )
 from benchmark.storage import BenchmarkStore
 
@@ -117,8 +117,7 @@ def import_github_review_json(
             for i, item in enumerate(raw["findings"], start=1)
         ]
 
-    has_terminal_review = any(r.get("state") in TERMINAL_REVIEW_STATES for r in reviews)
-    if not has_terminal_review and not findings:
+    if not has_completed_terminal_review(reviews) and not findings:
         raise ValueError(
             f"Export '{payload_path}' contains no attributable reviews or findings for provider '{provider}' on case {case_id}."
         )

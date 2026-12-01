@@ -16,7 +16,7 @@ If the new reviewer runs as a GitHub App that posts PR reviews or comments:
        setup_docs_url="https://cubic.dev",
    ),
    ```
-2. Provision an isolated private repo seeded from `pilot/base`:
+2. Ensure upstream `pilot/*` refs are fetched locally (`git fetch upstream 'refs/heads/pilot/*:refs/remotes/upstream/pilot/*'`) and `GITHUB_TOKEN` has permissions to create private repos (`Administration: Read and write`), push branches (`Contents: Read and write`), and open PRs (`Pull requests: Read and write`), then provision an isolated private repo seeded from `pilot/base`:
    ```sh
    python3 -m benchmark.cli provision-repos --owner <your-github-user> --repo bench-cubic
    ```

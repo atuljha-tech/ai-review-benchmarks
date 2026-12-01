@@ -202,6 +202,10 @@ class LLMAPIReviewerProvider(ReviewerProvider):
                 )
             else:
                 raise ValueError(f"Unsupported dialect: {self.spec.dialect}")
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(
+                redact_secrets(f"{self.name} timed out after {timeout}s: {exc}", [self._api_key])
+            ) from exc
         except httpx.HTTPError as exc:
             raise TransientProviderError(
                 redact_secrets(f"HTTP error: {exc}", [self._api_key])
@@ -276,6 +280,10 @@ class LLMAPIReviewerProvider(ReviewerProvider):
             attempt.status = AttemptStatus.QUOTA_STOPPED
             attempt.error = redact_secrets(str(exc), [self._api_key])
             attempt.quota_info = exc.quota_info
+            attempt.completed_at = utc_now_iso()
+        except TimeoutError as exc:
+            attempt.status = AttemptStatus.TIMED_OUT
+            attempt.error = redact_secrets(str(exc), [self._api_key])
             attempt.completed_at = utc_now_iso()
         except Exception as exc:
             attempt.status = AttemptStatus.FAILED

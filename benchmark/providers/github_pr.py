@@ -136,6 +136,15 @@ def filter_github_items(
     return out
 
 
+def has_completed_terminal_review(reviews: list[dict[str, Any]]) -> bool:
+    """Return True if any review has a terminal state and is not an in-progress placeholder."""
+    return any(
+        (r.get("state") in TERMINAL_REVIEW_STATES)
+        and not _looks_in_progress(r.get("body") or "")
+        for r in reviews
+    )
+
+
 def extract_findings_from_github_payload(
     reviews: list[dict[str, Any]],
     review_comments: list[dict[str, Any]],
@@ -375,31 +384,47 @@ class GitHubPRReviewerProvider(ReviewerProvider):
         pr_number: int,
         review_input: IsolatedReviewInput,
         ctx: AttemptContext,
-    ) -> tuple[dict[str, Any], list[ExtractedFinding]]:
+    ) -> tuple[dict[str, Any], list[ExtractedFinding], int]:
         deadline = self._monotonic() + ctx.timeout_seconds
         triggered_comment = False
         pinned_head = _pinned_sha(review_input.head_sha, f"case-{review_input.case_id}")
+        total_retries = 0
 
         seen_review_ids: set[Any] = set()
         seen_rc_ids: set[Any] = set()
         seen_ic_ids: set[Any] = set()
 
+        def _post_trigger() -> None:
+            self._request(
+                client,
+                "POST",
+                f"/repos/{self._repo_slug}/issues/{pr_number}/comments",
+                json={"body": self.spec.trigger_comment},
+            )
+
         if ctx.run_kind == RunKind.REPEAT:
-            init_reviews, init_rc, init_ic = self._fetch_pr_bot_activity(client, pr_number)
+            (init_reviews, init_rc, init_ic), retries = run_with_retries(
+                lambda: self._fetch_pr_bot_activity(client, pr_number),
+                ctx.retry_policy,
+                sleep_fn=self._sleep,
+            )
+            total_retries += retries
             seen_review_ids = {r.get("id") for r in init_reviews if r.get("id") is not None}
             seen_rc_ids = {c.get("id") for c in init_rc if c.get("id") is not None}
             seen_ic_ids = {ic.get("id") for ic in init_ic if ic.get("id") is not None}
             if self.spec.trigger_comment:
-                self._request(
-                    client,
-                    "POST",
-                    f"/repos/{self._repo_slug}/issues/{pr_number}/comments",
-                    json={"body": self.spec.trigger_comment},
-                )
+                _, trig_retries = run_with_retries(_post_trigger, ctx.retry_policy, sleep_fn=self._sleep)
+                total_retries += trig_retries
                 triggered_comment = True
 
         while True:
-            raw_reviews, raw_rc, raw_ic = self._fetch_pr_bot_activity(client, pr_number)
+            (raw_reviews, raw_rc, raw_ic), poll_retries = run_with_retries(
+                lambda: self._fetch_pr_bot_activity(client, pr_number),
+                ctx.retry_policy,
+                sleep_fn=self._sleep,
+            )
+            total_retries += poll_retries
+
             reviews = filter_github_items(
                 raw_reviews,
                 pinned_head_sha=pinned_head,
@@ -429,12 +454,7 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                     )
 
             findings = extract_findings_from_github_payload(reviews, review_comments, issue_comments)
-            has_terminal_review = any(
-                (r.get("state") in TERMINAL_REVIEW_STATES)
-                and not _looks_in_progress(r.get("body") or "")
-                for r in reviews
-            )
-            if has_terminal_review or findings:
+            if has_completed_terminal_review(reviews) or findings:
                 raw_payload = {
                     "pr_number": pr_number,
                     "repo": self._repo_slug,
@@ -445,7 +465,7 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                     "review_comments": review_comments,
                     "issue_comments": issue_comments,
                 }
-                return raw_payload, findings
+                return raw_payload, findings, total_retries
 
             if self._monotonic() >= deadline:
                 raise TimeoutError(
@@ -453,12 +473,8 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                 )
 
             if self.spec.trigger_comment and not triggered_comment and not (reviews or issue_comments):
-                self._request(
-                    client,
-                    "POST",
-                    f"/repos/{self._repo_slug}/issues/{pr_number}/comments",
-                    json={"body": self.spec.trigger_comment},
-                )
+                _, trig_retries = run_with_retries(_post_trigger, ctx.retry_policy, sleep_fn=self._sleep)
+                total_retries += trig_retries
                 triggered_comment = True
 
             self._sleep(ctx.poll_interval_seconds)
@@ -481,20 +497,23 @@ class GitHubPRReviewerProvider(ReviewerProvider):
             attempt.error = "; ".join(readiness.setup_steps)
             return attempt
 
-        def _execute() -> tuple[dict[str, Any], list[ExtractedFinding], str]:
-            if self._client is not None:
-                pr = self._find_or_create_pr(self._client, review_input)
-                raw_payload, findings = self._poll_first_response(self._client, pr["number"], review_input, ctx)
-                return raw_payload, findings, f"{self._repo_slug}#{pr['number']}"
-            with httpx.Client() as client:
-                pr = self._find_or_create_pr(client, review_input)
-                raw_payload, findings = self._poll_first_response(client, pr["number"], review_input, ctx)
-                return raw_payload, findings, f"{self._repo_slug}#{pr['number']}"
+        def _execute_with_client(client: httpx.Client) -> tuple[dict[str, Any], list[ExtractedFinding], str, int]:
+            pr, pr_retries = run_with_retries(
+                lambda: self._find_or_create_pr(client, review_input),
+                ctx.retry_policy,
+                sleep_fn=self._sleep,
+            )
+            raw_payload, findings, poll_retries = self._poll_first_response(
+                client, pr["number"], review_input, ctx
+            )
+            return raw_payload, findings, f"{self._repo_slug}#{pr['number']}", pr_retries + poll_retries
 
         try:
-            (raw_payload, findings, resolved_pr_ref), retries = run_with_retries(
-                _execute, ctx.retry_policy, sleep_fn=self._sleep
-            )
+            if self._client is not None:
+                raw_payload, findings, resolved_pr_ref, retries = _execute_with_client(self._client)
+            else:
+                with httpx.Client() as client:
+                    raw_payload, findings, resolved_pr_ref, retries = _execute_with_client(client)
             attempt.retry_count = retries
             attempt.pr_ref = resolved_pr_ref
             attempt.raw_response = raw_payload

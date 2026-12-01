@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -76,6 +77,15 @@ CREATE INDEX IF NOT EXISTS idx_judgments_attempt
 """
 
 
+_SAFE_PATH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _validate_path_component(value: str, field_name: str) -> str:
+    if not value or ".." in value or "/" in value or "\\" in value or not _SAFE_PATH_COMPONENT_RE.fullmatch(value):
+        raise ValueError(f"Unsafe path component for {field_name}: {value!r}")
+    return value
+
+
 class BenchmarkStore:
     """Stores benchmark runs, attempts, raw payloads, and verification judgments."""
 
@@ -119,13 +129,21 @@ class BenchmarkStore:
     def save_raw_artifact(self, attempt: ReviewAttempt) -> str | None:
         if attempt.raw_response is None:
             return attempt.raw_response_path
-        run_dir = self.raw_dir / attempt.run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
+        safe_run_id = _validate_path_component(attempt.run_id, "run_id")
+        safe_provider = _validate_path_component(attempt.provider, "provider")
+        safe_case_id = _validate_path_component(attempt.case_id, "case_id")
+
+        raw_root = self.raw_dir.resolve()
+        run_dir = (raw_root / safe_run_id).resolve()
+        run_dir.relative_to(raw_root)
         filename = (
-            f"{attempt.provider}_case{attempt.case_id}_{attempt.context_mode.value}"
+            f"{safe_provider}_case{safe_case_id}_{attempt.context_mode.value}"
             f"_{attempt.run_kind.value}_{attempt.repeat_index}.json"
         )
-        out_path = run_dir / filename
+        out_path = (run_dir / filename).resolve()
+        out_path.relative_to(raw_root)
+
+        run_dir.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
             json.dumps(attempt.raw_response, indent=2, ensure_ascii=False, default=str) + "\n",
             encoding="utf-8",

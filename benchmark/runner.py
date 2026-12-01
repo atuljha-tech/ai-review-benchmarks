@@ -37,7 +37,19 @@ def execute_benchmark(
 ) -> RunSummary:
     """Run or resume a benchmark batch across providers and cases."""
     all_cases = load_cases(repo_root)
-    wanted_ids = {cid.zfill(2) for cid in case_ids} if case_ids else {c.case_id for c in all_cases}
+    known_ids = {c.case_id for c in all_cases}
+    if case_ids is not None:
+        raw_ids = [cid.strip() for cid in case_ids if cid.strip()]
+        if not raw_ids:
+            raise ValueError("No case IDs selected.")
+        wanted_ids = {cid.zfill(2) for cid in raw_ids}
+        unknown_ids = sorted(wanted_ids - known_ids)
+        if unknown_ids:
+            raise ValueError(
+                f"Unknown case ID(s): {', '.join(unknown_ids)}. Available: {', '.join(sorted(known_ids))}"
+            )
+    else:
+        wanted_ids = known_ids
     selected_cases = [c for c in all_cases if c.case_id in wanted_ids]
     modes = list(context_modes)
     prov_list = list(provider_names)

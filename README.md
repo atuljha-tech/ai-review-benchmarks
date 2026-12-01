@@ -48,23 +48,31 @@ python3 -m benchmark.cli providers
 ### Running Live Provider Benchmarks (Isolated Private Repos)
 
 1. Review the pre-registered evaluation rules in [Experiment Protocol](docs/protocol.md).
-2. Provision one isolated private repo per GitHub App reviewer (seeded strictly from `pilot/base`, never `main` or `cases/`; existing non-private repositories and histories containing non-app files are rejected):
+2. If you copied only the default branch (for example via **Use this template**), fetch the upstream `pilot/*` baseline and case branches into local remote-tracking refs first:
+   ```sh
+   git remote add upstream https://github.com/prooflinedev/ai-review-benchmarks.git 2>/dev/null || true
+   git fetch upstream 'refs/heads/pilot/*:refs/remotes/upstream/pilot/*'
+   ```
+3. Export a `GITHUB_TOKEN` for an account permitted to create private repositories under `--owner`:
+   - Classic PAT: `repo` scope.
+   - Fine-grained PAT: `Administration: Read and write` (needed when creating new private repos), `Contents: Read and write` (pushing `pilot/*` branches), `Pull requests: Read and write` (opening/listing PRs), and `Metadata: Read`.
+   Then provision one newly created (or verified clean) isolated private repo per GitHub App reviewer (seeded strictly from `pilot/base`, never `main` or `cases/`; existing public repos, repos with tags/unexpected branches, and histories containing grading material are rejected):
    ```sh
    export GITHUB_TOKEN="<your-github-pat>"
    python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-proofline
    python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-coderabbit
    python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-greptile
    ```
-3. Install each GitHub App only on its own isolated repo, export `PROOFLINE_BENCH_REPO`, `CODERABBIT_BENCH_REPO`, `GREPTILE_BENCH_REPO` (or BYOK keys like `GROQ_API_KEY` / `OPENAI_API_KEY`), and run:
+4. Install each GitHub App only on its own isolated repo, export `PROOFLINE_BENCH_REPO`, `CODERABBIT_BENCH_REPO`, `GREPTILE_BENCH_REPO` (or BYOK keys like `GROQ_API_KEY` / `OPENAI_API_KEY`), and run:
    ```sh
    python3 -m benchmark.cli run --run-id batch-01 --providers proofline,coderabbit,greptile --context code_only
    python3 -m benchmark.cli run --run-id batch-01-snap --providers proofline,coderabbit,greptile --cases 04,05,06 --context with_snapshot
    ```
-4. If interrupted, resume without duplicating completed pairs:
+5. If interrupted, resume without duplicating completed pairs:
    ```sh
    python3 -m benchmark.cli resume --run-id batch-01
    ```
-5. Load verified judgments and generate JSON, CSV, and Markdown reports:
+6. Load verified judgments and generate JSON, CSV, and Markdown reports:
    ```sh
    python3 -m benchmark.cli score --judgments results/judgments.json
    python3 -m benchmark.cli report --providers proofline,coderabbit,greptile --context code_only

@@ -1,6 +1,9 @@
 """Tests for persistence, webhook deduplication, interrupted-run recovery, and repeats."""
 
 from pathlib import Path
+import pytest
+
+from benchmark.cli import main as cli_main
 
 from benchmark.models import (
     AttemptStatus,
@@ -187,3 +190,110 @@ def test_upsert_attempt_retry_returns_persisted_attempt_id(tmp_path: Path):
     assert saved_second.attempt_id == "orig-attempt-id"
     assert saved_second.status == AttemptStatus.COMPLETED
     assert store.get_by_idempotency_key(idem).attempt_id == "orig-attempt-id"
+
+
+def test_save_raw_artifact_blocks_path_traversal(tmp_path: Path):
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    bad_attempt = ReviewAttempt(
+        attempt_id="a1",
+        idempotency_key="k1",
+        run_id="../escape",
+        provider="p1",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        base_sha="b",
+        head_sha="h",
+        pr_ref="r#1",
+        trigger="manual_import",
+        provider_model_or_plan="m",
+        run_kind=RunKind.PRIMARY,
+        repeat_index=0,
+        retry_count=0,
+        started_at="2026-12-01T00:00:00Z",
+        completed_at="2026-12-01T00:00:01Z",
+        status=AttemptStatus.COMPLETED,
+        raw_response={"ok": True},
+    )
+    with pytest.raises(ValueError, match="Unsafe path component"):
+        store.save_raw_artifact(bad_attempt)
+    assert not (tmp_path / "escape").exists()
+
+    bad_provider = ReviewAttempt(
+        attempt_id="a2",
+        idempotency_key="k2",
+        run_id="run-1",
+        provider="../../evil",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        base_sha="b",
+        head_sha="h",
+        pr_ref="r#1",
+        trigger="manual_import",
+        provider_model_or_plan="m",
+        run_kind=RunKind.PRIMARY,
+        repeat_index=0,
+        retry_count=0,
+        started_at="2026-12-01T00:00:00Z",
+        completed_at="2026-12-01T00:00:01Z",
+        status=AttemptStatus.COMPLETED,
+        raw_response={"ok": True},
+    )
+    with pytest.raises(ValueError, match="Unsafe path component"):
+        store.save_raw_artifact(bad_provider)
+
+
+def test_execute_benchmark_rejects_unknown_case_ids_and_cli_ignores_trailing_comma(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    prov = _FlakyOrQuotaProvider("p1", {"01": AttemptStatus.COMPLETED})
+
+    with pytest.raises(ValueError, match="Unknown case ID"):
+        execute_benchmark(
+            repo_root=ROOT,
+            store=store,
+            run_id="bad-run",
+            provider_names=["p1"],
+            case_ids=["99"],
+            providers_override={"p1": prov},
+        )
+    assert store.get_run("bad-run") is None
+
+    # Trailing comma in CLI --cases must ignore blank segment rather than passing "" -> "00"
+    rc = cli_main(
+        [
+            "--root",
+            str(ROOT),
+            "--db",
+            str(tmp_path / "cli.sqlite"),
+            "run",
+            "--run-id",
+            "cli-trailing",
+            "--providers",
+            "openai_reviewer",
+            "--cases",
+            "01,",
+        ]
+    )
+    assert rc == 0
+    cli_store = BenchmarkStore(tmp_path / "cli.sqlite")
+    run_meta = cli_store.get_run("cli-trailing")
+    assert run_meta is not None
+    assert run_meta["config"]["cases"] == ["01"]
+
+    # Blank-only --cases "," must fail cleanly with exit code 1
+    rc_empty = cli_main(
+        [
+            "--root",
+            str(ROOT),
+            "--db",
+            str(tmp_path / "cli.sqlite"),
+            "run",
+            "--run-id",
+            "cli-empty",
+            "--providers",
+            "openai_reviewer",
+            "--cases",
+            ",",
+        ]
+    )
+    assert rc_empty == 1

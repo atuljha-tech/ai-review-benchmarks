@@ -16,6 +16,7 @@ from benchmark.cases import (
 )
 from benchmark.github_provision import (
     ensure_private_repo,
+    open_case_prs,
     push_isolated_pilot_branches,
 )
 from benchmark.models import ContextMode, IsolatedReviewInput
@@ -239,3 +240,124 @@ def test_push_isolated_pilot_branches_uses_askpass_and_blocks_non_app_history(tm
     assert seen_push_env.get("BENCH_GITHUB_TOKEN") == "ghp_secret123"
     assert "ghp_secret123" not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_verify_isolated_history_blocks_grading_blobs_and_commit_messages(tmp_path: Path):
+    # Repo 1: app-only filename (README.md) containing forbidden grading marker
+    r1 = tmp_path / "r1"
+    r1.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=r1, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=r1, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=r1, check=True)
+    (r1 / "README.md").write_text("See docs/protocol.md answer key\n", encoding="utf-8")
+    (r1 / "reports.py").write_text("x = 1\n", encoding="utf-8")
+    (r1 / "console.py").write_text("y = 1\n", encoding="utf-8")
+    (r1 / "migrations").mkdir()
+    (r1 / "migrations" / "001_initial.sql").write_text("CREATE TABLE t(id INT);\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=r1, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=r1, check=True)
+    subprocess.run(["git", "branch", "pilot/base"], cwd=r1, check=True)
+    subprocess.run(["git", "branch", "pilot/01"], cwd=r1, check=True)
+    (r1 / "cases" / "01").mkdir(parents=True)
+    (r1 / "cases" / "01" / "title.txt").write_text("Title\n", encoding="utf-8")
+    (r1 / "cases" / "01" / "body.md").write_text("Body\n", encoding="utf-8")
+    (r1 / "cases" / "01" / "change.patch").write_text("", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="forbidden grading marker"):
+        push_isolated_pilot_branches(r1, "owner", "repo", "tok")
+
+    # Repo 2: clean files, but commit message contains forbidden marker
+    r2 = tmp_path / "r2"
+    r2.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=r2, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=r2, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=r2, check=True)
+    (r2 / "README.md").write_text("Clean app readme\n", encoding="utf-8")
+    (r2 / "reports.py").write_text("x = 1\n", encoding="utf-8")
+    (r2 / "console.py").write_text("y = 1\n", encoding="utf-8")
+    (r2 / "migrations").mkdir()
+    (r2 / "migrations" / "001_initial.sql").write_text("CREATE TABLE t(id INT);\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=r2, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "Add TRUE_POSITIVE grading note"], cwd=r2, check=True)
+    subprocess.run(["git", "branch", "pilot/base"], cwd=r2, check=True)
+    subprocess.run(["git", "branch", "pilot/01"], cwd=r2, check=True)
+    (r2 / "cases" / "01").mkdir(parents=True)
+    (r2 / "cases" / "01" / "title.txt").write_text("Title\n", encoding="utf-8")
+    (r2 / "cases" / "01" / "body.md").write_text("Body\n", encoding="utf-8")
+    (r2 / "cases" / "01" / "change.patch").write_text("", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="commit message"):
+        push_isolated_pilot_branches(r2, "owner", "repo", "tok")
+
+
+def test_ensure_private_repo_rejects_dirty_reused_private_repo(monkeypatch):
+    def dirty_branch_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/owner/dirty":
+            return httpx.Response(200, json={"name": "dirty", "private": True, "visibility": "private"})
+        if request.url.path.endswith("/tags"):
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("/branches"):
+            return httpx.Response(200, json=[{"name": "main", "commit": {"sha": "abc"}}])
+        if request.url.path.endswith("/pulls"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "benchmark.github_provision.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(dirty_branch_handler)),
+    )
+    with pytest.raises(RuntimeError, match="unexpected remote branch 'main'"):
+        ensure_private_repo("tok", "owner", "dirty", expected_branches={"pilot/base": "sha1"})
+
+    def tagged_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/owner/tagged":
+            return httpx.Response(200, json={"name": "tagged", "private": True, "visibility": "private"})
+        if request.url.path.endswith("/tags"):
+            return httpx.Response(200, json=[{"name": "v1.0"}])
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(
+        "benchmark.github_provision.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(tagged_handler)),
+    )
+    with pytest.raises(RuntimeError, match="tags"):
+        ensure_private_repo("tok", "owner", "tagged", expected_branches={"pilot/base": "sha1"})
+
+
+def test_open_case_prs_validates_payloads_before_creating_repo_or_pushing(tmp_path: Path, monkeypatch):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("app\n", encoding="utf-8")
+    (tmp_path / "reports.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "console.py").write_text("y = 1\n", encoding="utf-8")
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "001_initial.sql").write_text("CREATE TABLE t(id INT);\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "branch", "pilot/base"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "branch", "pilot/01"], cwd=tmp_path, check=True)
+
+    # Invalid patch touching non-app file in cases/01/change.patch
+    (tmp_path / "cases" / "01").mkdir(parents=True)
+    (tmp_path / "cases" / "01" / "title.txt").write_text("Title\n", encoding="utf-8")
+    (tmp_path / "cases" / "01" / "body.md").write_text("Body\n", encoding="utf-8")
+    (tmp_path / "cases" / "01" / "change.patch").write_text(
+        "--- a/docs/protocol.md\n+++ b/docs/protocol.md\n",
+        encoding="utf-8",
+    )
+
+    remote_calls: list[str] = []
+    monkeypatch.setattr(
+        "benchmark.github_provision.ensure_private_repo",
+        lambda *a, **kw: remote_calls.append("ensure_private_repo"),
+    )
+    monkeypatch.setattr(
+        "benchmark.github_provision._push_verified_bare_repo",
+        lambda *a, **kw: remote_calls.append("push"),
+    )
+
+    with pytest.raises(AssertionError, match="Non-app file referenced in patch"):
+        open_case_prs(tmp_path, "owner", "repo", token="tok")
+    assert remote_calls == []

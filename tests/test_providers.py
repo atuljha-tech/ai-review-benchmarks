@@ -469,3 +469,115 @@ def test_manual_import_preserves_raw_github_payload_and_validates_provenance(tmp
             payload_path=wrong_author_file,
             pr_ref="u/r#1",
         )
+
+    # In-progress placeholder review with 0 findings must NOT be imported as COMPLETED
+    in_progress_file = tmp_path / "in_progress.json"
+    in_progress_file.write_text(
+        json.dumps(
+            {
+                "reviews": [
+                    {
+                        "id": 11,
+                        "commit_id": commit_sha,
+                        "user": {"login": "proofline[bot]"},
+                        "state": "COMMENTED",
+                        "body": "Review in progress, please wait.",
+                    }
+                ],
+                "review_comments": [],
+                "issue_comments": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no attributable"):
+        import_github_review_json(
+            store=store,
+            repo_root=ROOT,
+            run_id="imp-in-progress",
+            provider="proofline",
+            case_id="01",
+            context_mode=ContextMode.CODE_ONLY,
+            payload_path=in_progress_file,
+            pr_ref="u/r#1",
+        )
+
+
+def test_github_pr_polling_retries_do_not_repost_trigger_or_resnapshot():
+    state = {"trigger_posts": 0, "poll_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls"):
+            return httpx.Response(200, json=[_pr_payload()])
+        if path.endswith("/issues/7/comments") and request.method == "POST":
+            state["trigger_posts"] += 1
+            return httpx.Response(201, json={"id": 999})
+        if path.endswith("/pulls/7/reviews"):
+            state["poll_calls"] += 1
+            # Call 1: initial REPEAT snapshot; Call 2: transient 502; Call 3: retry succeeds with fresh review
+            if state["poll_calls"] == 2:
+                return httpx.Response(502, text="bad gateway")
+            reviews = [
+                {
+                    "id": 100,
+                    "commit_id": "head",
+                    "user": {"login": "coderabbitai[bot]"},
+                    "state": "COMMENTED",
+                    "body": "Old primary review",
+                }
+            ]
+            if state["poll_calls"] >= 3:
+                reviews.append(
+                    {
+                        "id": 101,
+                        "commit_id": "head",
+                        "user": {"login": "coderabbitai[bot]"},
+                        "state": "COMMENTED",
+                        "body": "Fresh repeat review after retry",
+                    }
+                )
+            return httpx.Response(200, json=reviews)
+        return httpx.Response(200, json=[])
+
+    provider = GitHubPRReviewerProvider(
+        spec=GITHUB_APP_SPECS["coderabbit"],
+        token="tok",
+        repo_slug="u/r",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    inp = IsolatedReviewInput("01", "Title", "Body", "diff", "base", "head", ContextMode.CODE_ONLY)
+    att = provider.run_review(
+        inp,
+        AttemptContext(
+            run_id="r-rep-retry",
+            run_kind=RunKind.REPEAT,
+            repeat_index=1,
+            retry_policy=RetryPolicy(max_retries=2),
+        ),
+    )
+    assert att.status == AttemptStatus.COMPLETED
+    assert att.retry_count == 1
+    assert state["trigger_posts"] == 1
+    assert [f.raw_text for f in att.findings] == ["Fresh repeat review after retry"]
+
+
+def test_llm_api_provider_records_timeout_as_timed_out():
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ReadTimeout("request timed out", request=request)
+
+    provider = LLMAPIReviewerProvider(
+        spec=LLM_BACKEND_SPECS["openai_reviewer"],
+        api_key="sk-test",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    inp = IsolatedReviewInput("01", "Title", "Body", "diff", "base", "head", ContextMode.CODE_ONLY)
+    attempt = provider.run_review(inp, AttemptContext(run_id="r-timeout", timeout_seconds=5))
+    assert calls["n"] == 1
+    assert attempt.status == AttemptStatus.TIMED_OUT
+    assert "timed out" in (attempt.error or "").lower()
