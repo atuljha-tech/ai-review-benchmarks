@@ -144,6 +144,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         provs = [p.strip() for p in args.providers.split(",") if p.strip()]
+        if not provs:
+            print("No valid provider names supplied to --providers.", file=sys.stderr)
+            return 1
         try:
             cids = _parse_case_ids_arg(args.cases)
         except ValueError as exc:
@@ -200,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             repeat=bool(cfg.get("repeat", False)),
             timeout_seconds=args.timeout,
             poll_interval_seconds=args.poll_interval,
+            resuming=True,
         )
         print(
             json.dumps(
@@ -231,12 +235,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "score":
-        n = load_judgments_file(store, args.judgments)
+        try:
+            n = load_judgments_file(store, args.judgments)
+        except (ValueError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            print(f"Invalid judgments file '{args.judgments}': {exc}", file=sys.stderr)
+            return 1
         print(json.dumps({"loaded_judgments": n}, indent=2))
         return 0
 
     if args.command == "report":
         provs = [p.strip() for p in args.providers.split(",") if p.strip()]
+        if not provs:
+            print("No valid provider names supplied to --providers.", file=sys.stderr)
+            return 1
         all_case_ids = [c.case_id for c in load_cases(root)]
         try:
             parsed_cids = _parse_case_ids_arg(args.cases, valid_ids=set(all_case_ids))

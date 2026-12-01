@@ -718,3 +718,42 @@ def test_github_pr_polling_follows_pagination():
     att = provider.run_review(inp, AttemptContext(run_id="r-page"))
     assert att.status == AttemptStatus.COMPLETED
     assert [f.raw_text for f in att.findings] == ["Found on page 2"]
+
+
+def test_manual_import_fallback_findings_reject_boolean_lines(tmp_path: Path):
+    case_01 = {c.case_id: c for c in load_cases(ROOT)}["01"]
+    commit_sha = case_01.head_sha or "case-01"
+    payload_file = tmp_path / "fallback.json"
+    payload_file.write_text(
+        json.dumps(
+            {
+                "base_sha": case_01.base_sha or "pilot/base",
+                "head_sha": commit_sha,
+                "reviews": [],
+                "review_comments": [],
+                "issue_comments": [],
+                "findings": [
+                    {
+                        "file_path": "reports.py",
+                        "line": True,
+                        "severity": "high",
+                        "summary": "Fallback finding with bool line",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    att = import_github_review_json(
+        store=store,
+        repo_root=ROOT,
+        run_id="imp-bool",
+        provider="custom_provider",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        payload_path=payload_file,
+        pr_ref="u/r#1",
+    )
+    assert att.status == AttemptStatus.COMPLETED
+    assert att.findings[0].line is None

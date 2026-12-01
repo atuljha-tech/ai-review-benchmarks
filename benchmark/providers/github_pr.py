@@ -24,6 +24,7 @@ from benchmark.providers.base import (
     ReviewerProvider,
     TransientProviderError,
     build_base_attempt,
+    normalize_line_number,
     redact_secrets,
     run_with_retries,
 )
@@ -163,7 +164,7 @@ def extract_findings_from_github_payload(
             ExtractedFinding(
                 finding_id=f"gh-rc-{c.get('id', idx)}",
                 file_path=c.get("path"),
-                line=c.get("line") or c.get("original_line"),
+                line=normalize_line_number(c.get("line")) or normalize_line_number(c.get("original_line")),
                 severity="inline_comment",
                 summary=body.splitlines()[0][:180],
                 raw_text=body,

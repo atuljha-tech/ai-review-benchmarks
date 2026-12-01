@@ -290,6 +290,29 @@ class BenchmarkStore:
             ).fetchone()
             return self._row_to_attempt(row) if row else None
 
+    def has_terminal_repeat_attempt_for_run(
+        self,
+        run_id: str,
+        provider: str,
+        case_id: str,
+        context_mode: ContextMode,
+        base_sha: str,
+        head_sha: str,
+    ) -> ReviewAttempt | None:
+        """Return existing completed/quota_stopped repeat attempt recorded under this run_id."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM review_attempts
+                WHERE run_id = ? AND provider = ? AND case_id = ? AND context_mode = ?
+                  AND base_sha = ? AND head_sha = ? AND run_kind = 'repeat'
+                  AND status IN ('completed', 'quota_stopped')
+                LIMIT 1
+                """,
+                (run_id, provider, case_id, context_mode.value, base_sha, head_sha),
+            ).fetchone()
+            return self._row_to_attempt(row) if row else None
+
     def next_repeat_index(
         self,
         provider: str,

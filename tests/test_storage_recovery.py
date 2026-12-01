@@ -386,3 +386,93 @@ def test_surrogate_finding_and_judgment_upsert_links_and_unknown_provider(tmp_pa
             case_ids=["01"],
         )
     assert store.get_run("bad-provider-run") is None
+
+
+def test_cli_rejects_blank_providers_and_object_judgments_and_resume_skips_completed_repeats(tmp_path: Path):
+    db_path = tmp_path / "cli.sqlite"
+
+    # Blank --providers in report and run must fail cleanly
+    assert (
+        cli_main(
+            [
+                "--root",
+                str(ROOT),
+                "--db",
+                str(db_path),
+                "report",
+                "--providers",
+                " , ",
+            ]
+        )
+        == 1
+    )
+    assert (
+        cli_main(
+            [
+                "--root",
+                str(ROOT),
+                "--db",
+                str(db_path),
+                "run",
+                "--run-id",
+                "blank-prov",
+                "--providers",
+                "",
+            ]
+        )
+        == 1
+    )
+
+    # JSON object root in score command must fail cleanly with exit code 1
+    bad_judgments = tmp_path / "obj.json"
+    bad_judgments.write_text('{"k": "v"}', encoding="utf-8")
+    assert (
+        cli_main(
+            [
+                "--root",
+                str(ROOT),
+                "--db",
+                str(db_path),
+                "score",
+                "--judgments",
+                str(bad_judgments),
+            ]
+        )
+        == 1
+    )
+
+    # Resuming an interrupted repeat run must skip already-completed repeats in the same run_id
+    store = BenchmarkStore(db_path)
+    prov1 = _FlakyOrQuotaProvider(
+        "p_rep",
+        {"01": AttemptStatus.COMPLETED, "02": AttemptStatus.FAILED},
+    )
+    first = execute_benchmark(
+        repo_root=ROOT,
+        store=store,
+        run_id="rep-run-1",
+        provider_names=["p_rep"],
+        case_ids=["01", "02"],
+        repeat=True,
+        providers_override={"p_rep": prov1},
+    )
+    assert first.executed == 2
+    assert prov1.calls == ["01", "02"]
+
+    prov2 = _FlakyOrQuotaProvider(
+        "p_rep",
+        {"01": AttemptStatus.COMPLETED, "02": AttemptStatus.COMPLETED},
+    )
+    resumed = execute_benchmark(
+        repo_root=ROOT,
+        store=store,
+        run_id="rep-run-1",
+        provider_names=["p_rep"],
+        case_ids=["01", "02"],
+        repeat=True,
+        providers_override={"p_rep": prov2},
+        resuming=True,
+    )
+    assert resumed.skipped_existing == 1
+    assert resumed.executed == 1
+    assert prov2.calls == ["02"]

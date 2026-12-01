@@ -395,6 +395,19 @@ def test_load_base_files_rejects_symlinks_and_diff_rejects_a_prefix(tmp_path: Pa
     with pytest.raises(AssertionError, match="Non-app file referenced in patch"):
         assert_no_leakage(a_prefixed)
 
+    mode_change_symlink = IsolatedReviewInput(
+        case_id="01",
+        title="Test",
+        body="Body",
+        diff="diff --git reports.py reports.py\nold mode 100644\nnew mode 120000\n",
+        base_sha="a",
+        head_sha="b",
+        context_mode=ContextMode.CODE_ONLY,
+        base_files={"reports.py": "pass\n"},
+    )
+    with pytest.raises(AssertionError, match="Symlink entries are forbidden"):
+        assert_no_leakage(mode_change_symlink)
+
 
 def test_verify_remote_repo_clean_paginates_pulls_and_standalone_push_checks_dest(tmp_path: Path, monkeypatch):
     # Page 1 has 100 valid pilot PRs, Page 2 has 1 rogue PR on main

@@ -27,11 +27,11 @@ Without strict context isolation, retry deduplication, and executable verificati
 
 ## How It Was Tested & Verified
 
-- `python3 -m pytest -v` (40 passed)
+- `python3 -m pytest -v` (42 passed)
 - `python3 -m benchmark.cli verify-cases` (programmatic SQLite reproductions of Cases `01`–`08`)
 - `python3 aws/deploy.py package --output /tmp/review-bench-stack.json && python3 aws/deploy.py smoke --template /tmp/review-bench-stack.json`
 - CI check run on this PR (`.github/workflows/check.yml`)
-- Proofline PR #1 self-review findings audited and addressed across commits `9c296c7`, `fa761d7`, and follow-up fixes
+- Proofline PR #1 self-review findings audited and addressed across commits `9c296c7`, `fa761d7`, `da9d2e7`, and follow-up fixes
 
 ## How to Reproduce
 

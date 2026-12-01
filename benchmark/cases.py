@@ -233,7 +233,14 @@ def assert_no_leakage(payload: IsolatedReviewInput) -> None:
             raise AssertionError(f"Non-app file leaked into base_files: {filename}")
 
     for line in payload.diff.splitlines():
-        if line.startswith(("new file mode 120000", "deleted file mode 120000", "index ")) and " 120000" in line:
+        if line.startswith(
+            (
+                "new file mode 120000",
+                "deleted file mode 120000",
+                "old mode 120000",
+                "new mode 120000",
+            )
+        ) or (line.startswith("index ") and " 120000" in line):
             raise AssertionError("Symlink entries are forbidden in isolated case patches.")
         if line == "GIT binary patch":
             raise AssertionError("Binary patches are forbidden in isolated case patches.")

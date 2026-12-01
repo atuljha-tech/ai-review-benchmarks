@@ -16,6 +16,7 @@ from benchmark.models import (
     make_idempotency_key,
     utc_now_iso,
 )
+from benchmark.providers.base import normalize_line_number
 from benchmark.providers.github_pr import (
     GITHUB_APP_SPECS,
     extract_findings_from_github_payload,
@@ -108,7 +109,7 @@ def import_github_review_json(
             ExtractedFinding(
                 finding_id=f"imp-{i}",
                 file_path=item.get("file_path"),
-                line=item.get("line"),
+                line=normalize_line_number(item.get("line")),
                 severity=str(item.get("severity", "comment")),
                 summary=str(item.get("summary", ""))[:180],
                 raw_text=str(item.get("raw_text", item.get("summary", ""))),

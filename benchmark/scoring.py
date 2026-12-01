@@ -288,8 +288,12 @@ def compute_shared_case_intersection(scorecards: list[ProviderScorecard]) -> lis
 def load_judgments_file(store: BenchmarkStore, json_path: Path) -> int:
     """Load manually verified judgments from a JSON file into the store."""
     items = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    if not isinstance(items, list):
+        raise ValueError("Judgments JSON must be an array of judgment objects.")
     count = 0
-    for item in items:
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Judgment entry #{idx} must be a JSON object.")
         judgment = FindingJudgment.from_dict(item)
         store.upsert_judgment(judgment)
         count += 1

@@ -34,6 +34,7 @@ def execute_benchmark(
     poll_interval_seconds: int = 15,
     max_retries: int = 2,
     providers_override: dict[str, ReviewerProvider] | None = None,
+    resuming: bool = False,
 ) -> RunSummary:
     """Run or resume a benchmark batch across providers and cases."""
     all_cases = load_cases(repo_root)
@@ -90,6 +91,19 @@ def execute_benchmark(
 
                 if not repeat:
                     existing = store.has_terminal_primary_attempt(
+                        provider=pname,
+                        case_id=case.case_id,
+                        context_mode=mode,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                    )
+                    if existing is not None:
+                        skipped += 1
+                        attempts.append(existing)
+                        continue
+                elif resuming:
+                    existing = store.has_terminal_repeat_attempt_for_run(
+                        run_id=run_id,
                         provider=pname,
                         case_id=case.case_id,
                         context_mode=mode,
