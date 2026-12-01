@@ -29,3 +29,59 @@ Many reviewers offer free reviews, credits, or trials. Greptile lists a free Sta
 ## Submit your work
 
 Open a PR in your private working repository with your benchmark code, rerun instructions, coverage table, and a short report. Pick one result and take us from the commit and original review comment to the behavior you verified and the score you assigned. Explain one limitation that could change your conclusion. Give the hiring team read access to the PR and its evidence, and share the link through the application route for your role. [Proofline careers](https://proofline.sh/careers/)
+
+---
+
+## Benchmark Harness Architecture & Usage
+
+This repository includes a modular Python 3.10+ benchmarking harness (`benchmark/`) with programmatic ground-truth verification (`benchmark/case_verifier.py`), SQLite + raw-JSON persistence (`benchmark/storage.py`), isolated GitHub PR provisioning (`benchmark/github_provision.py`), provider adapters (`benchmark/providers/`), and strict denominator-aware scoring (`benchmark/scoring.py`, `benchmark/report.py`).
+
+### Quick Start (Local Verification & Tests)
+
+```sh
+python3 -m pip install -e ".[dev]"
+python3 -m pytest -v
+python3 -m benchmark.cli verify-cases
+python3 -m benchmark.cli providers
+```
+
+### Running Live Provider Benchmarks (Isolated Private Repos)
+
+1. Review the pre-registered evaluation rules in [Experiment Protocol](docs/protocol.md).
+2. If you copied only the default branch (for example via **Use this template**), fetch the upstream `pilot/*` baseline and case branches into local remote-tracking refs first:
+   ```sh
+   git remote add upstream https://github.com/prooflinedev/ai-review-benchmarks.git 2>/dev/null || true
+   git fetch upstream 'refs/heads/pilot/*:refs/remotes/upstream/pilot/*'
+   ```
+3. Export a `GITHUB_TOKEN` for an account permitted to create private repositories under `--owner`:
+   - Classic PAT: `repo` scope.
+   - Fine-grained PAT: `Administration: Read and write` (needed when creating new private repos), `Contents: Read and write` (pushing `pilot/*` branches), `Pull requests: Read and write` (opening/listing PRs), and `Metadata: Read`.
+   Then provision one newly created (or verified clean) isolated private repo per GitHub App reviewer (seeded strictly from `pilot/base`, never `main` or `cases/`; existing public repos, repos with tags/unexpected branches, and histories containing grading material are rejected):
+   ```sh
+   export GITHUB_TOKEN="<your-github-pat>"
+   python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-proofline
+   python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-coderabbit
+   python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-greptile
+   ```
+4. Install each GitHub App only on its own isolated repo, export `PROOFLINE_BENCH_REPO`, `CODERABBIT_BENCH_REPO`, `GREPTILE_BENCH_REPO` (or BYOK keys like `GROQ_API_KEY` / `OPENAI_API_KEY`), and run:
+   ```sh
+   python3 -m benchmark.cli run --run-id batch-01 --providers proofline,coderabbit,greptile --context code_only
+   python3 -m benchmark.cli run --run-id batch-01-snap --providers proofline,coderabbit,greptile --cases 04,05,06 --context with_snapshot
+   ```
+5. If interrupted, resume without duplicating completed pairs:
+   ```sh
+   python3 -m benchmark.cli resume --run-id batch-01
+   ```
+6. Load verified judgments and generate JSON, CSV, and Markdown reports:
+   ```sh
+   python3 -m benchmark.cli score --judgments results/judgments.json
+   python3 -m benchmark.cli report --providers proofline,coderabbit,greptile --context code_only
+   ```
+
+### Additional Documentation
+
+- [Pre-Registered Evaluation Protocol](docs/protocol.md)
+- [Adding Another Provider](docs/add_provider.md)
+- [Benchmark Report](docs/BENCHMARK_REPORT.md)
+- [PR Submission Template](docs/PR_DESCRIPTION.md)
+- [Two-Minute Video Script](docs/VIDEO_SCRIPT.md)

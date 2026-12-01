@@ -21,3 +21,9 @@ jobs:
         run: |
           python3 aws/deploy.py package --output "$RUNNER_TEMP/report-stack.json"
           python3 aws/deploy.py smoke --template "$RUNNER_TEMP/report-stack.json"
+      - name: Run benchmark test suite and case verifications
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --no-cache-dir ".[dev]"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -v
+          "$RUNNER_TEMP/venv/bin/python" -m benchmark.cli verify-cases

@@ -1,5 +1,9 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
 /reports.sqlite
 /reports.sqlite-*
+/results/benchmark_runs.sqlite*
+.env
+.env.*
 .DS_Store
