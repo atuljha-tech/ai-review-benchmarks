@@ -25,6 +25,7 @@ from benchmark.providers.base import (
     TransientProviderError,
     build_base_attempt,
     format_isolated_review_prompt,
+    normalize_line_number,
     redact_secrets,
     run_with_retries,
 )
@@ -100,7 +101,7 @@ def parse_structured_findings(text: str, prefix: str) -> list[ExtractedFinding]:
                 ExtractedFinding(
                     finding_id=f"{prefix}-{idx}",
                     file_path=item.get("file_path") or item.get("file"),
-                    line=item.get("line") if isinstance(item.get("line"), int) else None,
+                    line=normalize_line_number(item.get("line")),
                     severity=str(item.get("severity") or "medium"),
                     summary=summary[:180],
                     raw_text=details,
@@ -233,17 +234,57 @@ class LLMAPIReviewerProvider(ReviewerProvider):
                 redact_secrets(f"{self.name} HTTP {resp.status_code}: {resp.text[:300]}", [self._api_key])
             )
         payload = resp.json()
-
-        if self.spec.dialect == "openai_compatible":
-            text = payload["choices"][0]["message"]["content"]
-        elif self.spec.dialect == "anthropic":
-            text = "".join(b.get("text", "") for b in payload.get("content", []))
-        else:
-            text = "".join(
-                p.get("text", "")
-                for p in payload["candidates"][0]["content"]["parts"]
-            )
+        text = self._extract_response_text(payload)
         return payload, text
+
+    def _extract_response_text(self, payload: dict[str, Any]) -> str:
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"{self.name} returned non-object JSON payload.")
+
+        reason_parts: list[str] = []
+        if self.spec.dialect == "openai_compatible":
+            choices = payload.get("choices") or []
+            if not isinstance(choices, list) or not choices:
+                raise RuntimeError(f"{self.name} returned no choices.")
+            first = choices[0] or {}
+            msg = first.get("message") or {}
+            if first.get("finish_reason"):
+                reason_parts.append(f"finish_reason={first['finish_reason']}")
+            if msg.get("refusal"):
+                reason_parts.append(f"refusal={msg['refusal']}")
+            raw_content = msg.get("content")
+            text = raw_content if isinstance(raw_content, str) else ""
+        elif self.spec.dialect == "anthropic":
+            if payload.get("stop_reason"):
+                reason_parts.append(f"stop_reason={payload['stop_reason']}")
+            blocks = payload.get("content") or []
+            text = "".join(
+                str(b.get("text", ""))
+                for b in blocks
+                if isinstance(b, dict) and b.get("type", "text") == "text"
+            )
+        else:
+            prompt_fb = payload.get("promptFeedback") or {}
+            if prompt_fb.get("blockReason"):
+                reason_parts.append(f"blockReason={prompt_fb['blockReason']}")
+            candidates = payload.get("candidates") or []
+            if not isinstance(candidates, list) or not candidates:
+                detail = f" ({', '.join(reason_parts)})" if reason_parts else ""
+                raise RuntimeError(f"{self.name} returned no candidates{detail}.")
+            first = candidates[0] or {}
+            if first.get("finishReason"):
+                reason_parts.append(f"finishReason={first['finishReason']}")
+            parts = (first.get("content") or {}).get("parts") or []
+            text = "".join(
+                str(p.get("text", ""))
+                for p in parts
+                if isinstance(p, dict)
+            )
+
+        if not text.strip():
+            detail = f" ({', '.join(reason_parts)})" if reason_parts else ""
+            raise RuntimeError(f"{self.name} returned empty response content{detail}.")
+        return text
 
     def run_review(self, review_input: IsolatedReviewInput, ctx: AttemptContext) -> ReviewAttempt:
         readiness = self.check_readiness()

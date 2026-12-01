@@ -19,6 +19,7 @@ from benchmark.cases import (
     load_cases,
 )
 from benchmark.models import CaseSpec, ContextMode, IsolatedReviewInput
+from benchmark.providers.github_pr import _verify_pr_matches_input
 
 _PILOT_BRANCH_RE = re.compile(r"^(?:pilot/base|pilot/[0-9]{2}(?:-snapshot)?)$")
 
@@ -66,6 +67,31 @@ def _require_private_repo_payload(repo_data: dict[str, Any], owner: str, repo_na
     return repo_data
 
 
+def _github_get_all_pages(
+    client: httpx.Client,
+    token: str,
+    path: str,
+    params: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = _github_request(
+            client,
+            token,
+            "GET",
+            path,
+            params={**(params or {}), "per_page": 100, "page": page},
+        )
+        if not isinstance(batch, list):
+            break
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return items
+
+
 def _verify_remote_repo_clean(
     client: httpx.Client,
     token: str,
@@ -79,21 +105,15 @@ def _verify_remote_repo_clean(
         token,
         "GET",
         f"/repos/{owner}/{repo_name}/tags",
-        params={"per_page": 100},
+        params={"per_page": 1},
     )
     if tags:
         raise RuntimeError(
             f"Refusing to reuse {owner}/{repo_name}: remote repository already contains tags."
         )
 
-    branches = _github_request(
-        client,
-        token,
-        "GET",
-        f"/repos/{owner}/{repo_name}/branches",
-        params={"per_page": 100},
-    )
-    for branch in branches or []:
+    branches = _github_get_all_pages(client, token, f"/repos/{owner}/{repo_name}/branches")
+    for branch in branches:
         bname = str(branch.get("name") or "")
         bsha = str((branch.get("commit") or {}).get("sha") or "")
         if expected_branches is not None:
@@ -111,14 +131,13 @@ def _verify_remote_repo_clean(
                 f"Refusing to reuse {owner}/{repo_name}: unexpected remote branch '{bname}'."
             )
 
-    pulls = _github_request(
+    pulls = _github_get_all_pages(
         client,
         token,
-        "GET",
         f"/repos/{owner}/{repo_name}/pulls",
-        params={"state": "all", "per_page": 100},
+        params={"state": "all"},
     )
-    for pr in pulls or []:
+    for pr in pulls:
         base_ref = str((pr.get("base") or {}).get("ref") or "")
         head_ref = str((pr.get("head") or {}).get("ref") or "")
         head_valid = (
@@ -316,6 +335,7 @@ def push_isolated_pilot_branches(
             bare,
             include_snapshot_branches=include_snapshot_branches,
         )
+        ensure_private_repo(token, owner, repo_name, expected_branches=pushed_shas)
         _push_verified_bare_repo(bare, td_path, owner, repo_name, token)
     return pushed_shas
 
@@ -371,6 +391,7 @@ def open_case_prs(
             )
             if existing:
                 pr = existing[0]
+                _verify_pr_matches_input(pr, payload)
             else:
                 pr = _github_request(
                     client,
@@ -384,6 +405,7 @@ def open_case_prs(
                         "base": "pilot/base",
                     },
                 )
+                _verify_pr_matches_input(pr, payload)
             results.append(
                 ProvisionedPR(
                     case_id=case.case_id,

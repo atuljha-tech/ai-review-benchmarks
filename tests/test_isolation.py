@@ -232,6 +232,17 @@ def test_push_isolated_pilot_branches_uses_askpass_and_blocks_non_app_history(tm
         return real_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr("benchmark.github_provision.subprocess.run", spy_run)
+    orig_client = httpx.Client
+
+    def clean_repo_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/owner/repo":
+            return httpx.Response(200, json={"name": "repo", "private": True, "visibility": "private"})
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(
+        "benchmark.github_provision.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(clean_repo_handler)),
+    )
     with pytest.raises(RuntimeError) as exc_info:
         push_isolated_pilot_branches(clean_repo, "owner", "repo", "ghp_secret123")
 
@@ -361,3 +372,130 @@ def test_open_case_prs_validates_payloads_before_creating_repo_or_pushing(tmp_pa
     with pytest.raises(AssertionError, match="Non-app file referenced in patch"):
         open_case_prs(tmp_path, "owner", "repo", token="tok")
     assert remote_calls == []
+
+
+def test_load_base_files_rejects_symlinks_and_diff_rejects_a_prefix(tmp_path: Path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top secret\n", encoding="utf-8")
+    (tmp_path / "reports.py").symlink_to(secret)
+    with pytest.raises(AssertionError, match="Symlink disallowed"):
+        load_base_files(tmp_path, None)
+
+    # -p0 patch with a/reports.py must be rejected because git apply -p0 writes a/reports.py
+    a_prefixed = IsolatedReviewInput(
+        case_id="01",
+        title="Test",
+        body="Body",
+        diff="--- a/reports.py\n+++ a/reports.py\n",
+        base_sha="a",
+        head_sha="b",
+        context_mode=ContextMode.CODE_ONLY,
+        base_files={"reports.py": "pass\n"},
+    )
+    with pytest.raises(AssertionError, match="Non-app file referenced in patch"):
+        assert_no_leakage(a_prefixed)
+
+
+def test_verify_remote_repo_clean_paginates_pulls_and_standalone_push_checks_dest(tmp_path: Path, monkeypatch):
+    # Page 1 has 100 valid pilot PRs, Page 2 has 1 rogue PR on main
+    def paginated_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/owner/repo":
+            return httpx.Response(200, json={"name": "repo", "private": True, "visibility": "private"})
+        if request.url.path.endswith("/tags"):
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("/branches"):
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("/pulls"):
+            page = int(request.url.params.get("page", "1"))
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"number": i, "base": {"ref": "pilot/base"}, "head": {"ref": "pilot/01"}}
+                        for i in range(1, 101)
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=[{"number": 101, "base": {"ref": "main"}, "head": {"ref": "feat/leak"}}],
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "benchmark.github_provision.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(paginated_handler)),
+    )
+    with pytest.raises(RuntimeError, match="PR #101"):
+        ensure_private_repo("tok", "owner", "repo", expected_branches={"pilot/base": "sha1", "pilot/01": "sha2"})
+
+    # Standalone push_isolated_pilot_branches must reject dirty destination before running git push
+    clean_repo = tmp_path / "clean_push"
+    clean_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=clean_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=clean_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=clean_repo, check=True)
+    (clean_repo / "README.md").write_text("app\n", encoding="utf-8")
+    (clean_repo / "reports.py").write_text("x = 1\n", encoding="utf-8")
+    (clean_repo / "console.py").write_text("y = 1\n", encoding="utf-8")
+    (clean_repo / "migrations").mkdir()
+    (clean_repo / "migrations" / "001_initial.sql").write_text("CREATE TABLE t(id INT);\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=clean_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=clean_repo, check=True)
+    subprocess.run(["git", "branch", "pilot/base"], cwd=clean_repo, check=True)
+    subprocess.run(["git", "branch", "pilot/01"], cwd=clean_repo, check=True)
+    (clean_repo / "cases" / "01").mkdir(parents=True)
+    (clean_repo / "cases" / "01" / "title.txt").write_text("Title\n", encoding="utf-8")
+    (clean_repo / "cases" / "01" / "body.md").write_text("Body\n", encoding="utf-8")
+    (clean_repo / "cases" / "01" / "change.patch").write_text("", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="PR #101"):
+        push_isolated_pilot_branches(clean_repo, "owner", "repo", "tok")
+
+
+def test_open_case_prs_rejects_reused_pr_with_edited_body(tmp_path: Path, monkeypatch):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("app\n", encoding="utf-8")
+    (tmp_path / "reports.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "console.py").write_text("y = 1\n", encoding="utf-8")
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "001_initial.sql").write_text("CREATE TABLE t(id INT);\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "branch", "pilot/base"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "branch", "pilot/01"], cwd=tmp_path, check=True)
+    base_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "pilot/base"], text=True).strip()
+    (tmp_path / "cases" / "01").mkdir(parents=True)
+    (tmp_path / "cases" / "01" / "title.txt").write_text("Title\n", encoding="utf-8")
+    (tmp_path / "cases" / "01" / "body.md").write_text("Expected Body\n", encoding="utf-8")
+    (tmp_path / "cases" / "01" / "change.patch").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("benchmark.github_provision.ensure_private_repo", lambda *a, **kw: {"private": True})
+    monkeypatch.setattr("benchmark.github_provision._push_verified_bare_repo", lambda *a, **kw: None)
+
+    def edited_pr_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/owner/repo/pulls":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 1,
+                        "html_url": "https://github.com/owner/repo/pull/1",
+                        "title": "Title",
+                        "body": "Tampered Body",
+                        "base": {"ref": "pilot/base", "sha": base_sha},
+                        "head": {"ref": "pilot/01", "sha": base_sha},
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "benchmark.github_provision.httpx.Client",
+        lambda *a, **kw: orig_client(transport=httpx.MockTransport(edited_pr_handler)),
+    )
+    with pytest.raises(ValueError, match="body does not match"):
+        open_case_prs(tmp_path, "owner", "repo", token="tok")

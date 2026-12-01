@@ -358,25 +358,57 @@ class GitHubPRReviewerProvider(ReviewerProvider):
     def _allowed_logins(self) -> set[str]:
         return {b.lower() for b in self.spec.bot_logins}
 
+    def _request_paginated(
+        self,
+        client: httpx.Client,
+        path: str,
+        retry_policy: Any,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        items: list[dict[str, Any]] = []
+        page = 1
+        total_retries = 0
+        while True:
+            page_params = {**(params or {}), "per_page": 100, "page": page}
+            batch, retries = run_with_retries(
+                lambda p=page_params: self._request(client, "GET", path, params=p),
+                retry_policy,
+                sleep_fn=self._sleep,
+            )
+            total_retries += retries
+            if not isinstance(batch, list):
+                break
+            items.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return items, total_retries
+
     def _fetch_pr_bot_activity(
         self,
         client: httpx.Client,
         pr_number: int,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        retry_policy: Any = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int]:
+        from benchmark.providers.base import RetryPolicy
+
+        policy = retry_policy or RetryPolicy(max_retries=0)
         allowed = self._allowed_logins()
-        reviews = filter_github_items(
-            self._request(client, "GET", f"/repos/{self._repo_slug}/pulls/{pr_number}/reviews"),
-            allowed_logins=allowed,
+        raw_reviews, r1 = self._request_paginated(
+            client, f"/repos/{self._repo_slug}/pulls/{pr_number}/reviews", policy
         )
-        review_comments = filter_github_items(
-            self._request(client, "GET", f"/repos/{self._repo_slug}/pulls/{pr_number}/comments"),
-            allowed_logins=allowed,
+        raw_rc, r2 = self._request_paginated(
+            client, f"/repos/{self._repo_slug}/pulls/{pr_number}/comments", policy
         )
-        issue_comments = filter_github_items(
-            self._request(client, "GET", f"/repos/{self._repo_slug}/issues/{pr_number}/comments"),
-            allowed_logins=allowed,
+        raw_ic, r3 = self._request_paginated(
+            client, f"/repos/{self._repo_slug}/issues/{pr_number}/comments", policy
         )
-        return reviews, review_comments, issue_comments
+        return (
+            filter_github_items(raw_reviews, allowed_logins=allowed),
+            filter_github_items(raw_rc, allowed_logins=allowed),
+            filter_github_items(raw_ic, allowed_logins=allowed),
+            r1 + r2 + r3,
+        )
 
     def _poll_first_response(
         self,
@@ -403,10 +435,8 @@ class GitHubPRReviewerProvider(ReviewerProvider):
             )
 
         if ctx.run_kind == RunKind.REPEAT:
-            (init_reviews, init_rc, init_ic), retries = run_with_retries(
-                lambda: self._fetch_pr_bot_activity(client, pr_number),
-                ctx.retry_policy,
-                sleep_fn=self._sleep,
+            init_reviews, init_rc, init_ic, retries = self._fetch_pr_bot_activity(
+                client, pr_number, ctx.retry_policy
             )
             total_retries += retries
             seen_review_ids = {r.get("id") for r in init_reviews if r.get("id") is not None}
@@ -418,10 +448,8 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                 triggered_comment = True
 
         while True:
-            (raw_reviews, raw_rc, raw_ic), poll_retries = run_with_retries(
-                lambda: self._fetch_pr_bot_activity(client, pr_number),
-                ctx.retry_policy,
-                sleep_fn=self._sleep,
+            raw_reviews, raw_rc, raw_ic, poll_retries = self._fetch_pr_bot_activity(
+                client, pr_number, ctx.retry_policy
             )
             total_retries += poll_retries
 

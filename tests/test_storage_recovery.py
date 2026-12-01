@@ -9,6 +9,8 @@ from benchmark.models import (
     AttemptStatus,
     ContextMode,
     ExtractedFinding,
+    FindingJudgment,
+    FindingLabel,
     IsolatedReviewInput,
     ReviewAttempt,
     RunKind,
@@ -297,3 +299,90 @@ def test_execute_benchmark_rejects_unknown_case_ids_and_cli_ignores_trailing_com
         ]
     )
     assert rc_empty == 1
+
+    # Blank --cases in report must also fail cleanly instead of generating a 0-case report
+    rc_report_empty = cli_main(
+        [
+            "--root",
+            str(ROOT),
+            "--db",
+            str(tmp_path / "cli.sqlite"),
+            "report",
+            "--providers",
+            "openai_reviewer",
+            "--cases",
+            "",
+        ]
+    )
+    assert rc_report_empty == 1
+
+
+def test_surrogate_finding_and_judgment_upsert_links_and_unknown_provider(tmp_path: Path):
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    # Unpaired UTF-16 surrogate in finding must serialize safely without UnicodeEncodeError
+    surrogate_attempt = ReviewAttempt(
+        attempt_id="a-surrogate",
+        idempotency_key="k-surrogate",
+        run_id="run-surr",
+        provider="proofline_cli",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        base_sha="b",
+        head_sha="h",
+        pr_ref="cli:01",
+        trigger="cli",
+        provider_model_or_plan="m",
+        run_kind=RunKind.PRIMARY,
+        repeat_index=0,
+        retry_count=0,
+        started_at="2026-12-01T00:00:00Z",
+        completed_at="2026-12-01T00:00:01Z",
+        status=AttemptStatus.COMPLETED,
+        raw_response={"text": "bad\ud800surrogate"},
+        findings=[ExtractedFinding("f1", "reports.py", 1, "high", "bad\ud800sum", "bad\ud800raw")],
+    )
+    saved = store.upsert_attempt(surrogate_attempt)
+    assert saved.attempt_id == "a-surrogate"
+
+    # Re-importing a judgment must update finding_id and expected_defect_id too
+    j1 = FindingJudgment(
+        judgment_id="j-reimport",
+        attempt_id="a-surrogate",
+        provider="proofline_cli",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        finding_id="f-old",
+        expected_defect_id=None,
+        label=FindingLabel.UNCERTAIN,
+        rationale="initial",
+        verification_evidence="ev1",
+    )
+    store.upsert_judgment(j1)
+    j2 = FindingJudgment(
+        judgment_id="j-reimport",
+        attempt_id="a-surrogate",
+        provider="proofline_cli",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        finding_id="f1",
+        expected_defect_id="DEF-01",
+        label=FindingLabel.TRUE_POSITIVE,
+        rationale="corrected",
+        verification_evidence="ev2",
+    )
+    store.upsert_judgment(j2)
+    stored_j = store.list_judgments("proofline_cli")[0]
+    assert stored_j.finding_id == "f1"
+    assert stored_j.expected_defect_id == "DEF-01"
+    assert stored_j.label == FindingLabel.TRUE_POSITIVE
+
+    # Unknown provider must fail BEFORE creating a run record in SQLite
+    with pytest.raises(KeyError, match="Unknown provider"):
+        execute_benchmark(
+            repo_root=ROOT,
+            store=store,
+            run_id="bad-provider-run",
+            provider_names=["nonexistent_provider"],
+            case_ids=["01"],
+        )
+    assert store.get_run("bad-provider-run") is None

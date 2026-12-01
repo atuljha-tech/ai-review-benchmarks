@@ -11,9 +11,9 @@ import re
 import subprocess
 import tempfile
 import time
-from typing import Callable, Iterable, Mapping, TypeVar
+from typing import Any, Callable, Iterable, Mapping, TypeVar
 
-from benchmark.cases import assert_no_leakage
+from benchmark.cases import assert_no_leakage, is_allowed_app_path
 from benchmark.models import (
     AttemptStatus,
     IsolatedReviewInput,
@@ -85,12 +85,38 @@ def build_cli_env(
     return env
 
 
+def normalize_line_number(val: Any) -> int | None:
+    """Return int line number, rejecting booleans and non-integer values."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
 def _decode_stream(val: str | bytes | None) -> str:
     if val is None:
         return ""
     if isinstance(val, bytes):
         return val.decode("utf-8", errors="replace")
     return val
+
+
+def _verify_workspace_files_allowed(work: Path) -> None:
+    """Ensure every workspace entry outside .git is a regular non-symlink app-allowed file."""
+    work_resolved = work.resolve()
+    for root, dirs, files in os.walk(work_resolved, followlinks=False):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        root_path = Path(root)
+        for d in dirs:
+            if (root_path / d).is_symlink():
+                raise AssertionError(f"Symlink directory created in reviewer workspace: {d}")
+        for fname in files:
+            fpath = root_path / fname
+            if fpath.is_symlink():
+                raise AssertionError(f"Symlink file created in reviewer workspace: {fname}")
+            rel = fpath.relative_to(work_resolved).as_posix()
+            if not is_allowed_app_path(rel):
+                raise AssertionError(f"Non-app file present in reviewer workspace: {rel}")
 
 
 def run_cli_in_isolated_repo(
@@ -108,7 +134,9 @@ def run_cli_in_isolated_repo(
     populates `attempt` with a terminal status (`TIMED_OUT` or `FAILED`) and returns None.
     """
     assert_no_leakage(review_input)
+    setup_env = build_cli_env()
     cli_env = build_cli_env(allowed_vars=allowed_env_vars)
+    cli_secrets = [cli_env[k] for k in allowed_env_vars if k in cli_env]
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -121,18 +149,19 @@ def run_cli_in_isolated_repo(
             dest.write_text(body, encoding="utf-8")
 
         try:
-            subprocess.run(["git", "init", "-q"], cwd=work, check=True, env=cli_env)
-            subprocess.run(["git", "config", "user.email", "bench@example.invalid"], cwd=work, check=True, env=cli_env)
-            subprocess.run(["git", "config", "user.name", "Bench"], cwd=work, check=True, env=cli_env)
-            subprocess.run(["git", "add", "."], cwd=work, check=True, env=cli_env)
-            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=work, check=True, env=cli_env)
+            subprocess.run(["git", "init", "-q"], cwd=work, check=True, env=setup_env)
+            subprocess.run(["git", "config", "user.email", "bench@example.invalid"], cwd=work, check=True, env=setup_env)
+            subprocess.run(["git", "config", "user.name", "Bench"], cwd=work, check=True, env=setup_env)
+            subprocess.run(["git", "add", "."], cwd=work, check=True, env=setup_env)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=work, check=True, env=setup_env)
             if review_input.diff.strip():
                 patch_file = work / ".bench.patch"
                 patch_file.write_text(review_input.diff, encoding="utf-8")
-                subprocess.run(["git", "apply", "-p0", str(patch_file)], cwd=work, check=True, env=cli_env)
+                subprocess.run(["git", "apply", "-p0", str(patch_file)], cwd=work, check=True, env=setup_env)
                 patch_file.unlink()
             if stage_patch:
-                subprocess.run(["git", "add", "."], cwd=work, check=True, env=cli_env)
+                subprocess.run(["git", "add", "."], cwd=work, check=True, env=setup_env)
+            _verify_workspace_files_allowed(work)
 
             return subprocess.run(
                 cmd,
@@ -147,14 +176,14 @@ def run_cli_in_isolated_repo(
             attempt.error = f"{provider_name} timed out after {ctx.timeout_seconds}s"
             attempt.raw_response = {
                 "timeout_seconds": ctx.timeout_seconds,
-                "stdout": _decode_stream(exc.stdout),
-                "stderr": _decode_stream(exc.stderr),
+                "stdout": redact_secrets(_decode_stream(exc.stdout), cli_secrets),
+                "stderr": redact_secrets(_decode_stream(exc.stderr), cli_secrets),
             }
             attempt.completed_at = utc_now_iso()
             return None
         except (subprocess.SubprocessError, OSError) as exc:
             attempt.status = AttemptStatus.FAILED
-            attempt.error = redact_secrets(str(exc))[:500]
+            attempt.error = redact_secrets(str(exc), cli_secrets)[:500]
             attempt.completed_at = utc_now_iso()
             return None
 

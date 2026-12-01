@@ -94,6 +94,21 @@ def _parse_contexts(val: str) -> list[ContextMode]:
     return [ContextMode(val)]
 
 
+def _parse_case_ids_arg(raw_cases: str | None, valid_ids: set[str] | None = None) -> list[str] | None:
+    if raw_cases is None:
+        return None
+    cids = [c.strip().zfill(2) for c in raw_cases.split(",") if c.strip()]
+    if not cids:
+        raise ValueError("No valid case IDs supplied to --cases.")
+    if valid_ids is not None:
+        unknown = sorted(set(cids) - valid_ids)
+        if unknown:
+            raise ValueError(
+                f"Unknown case ID(s): {', '.join(unknown)}. Available: {', '.join(sorted(valid_ids))}"
+            )
+    return cids
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -129,12 +144,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         provs = [p.strip() for p in args.providers.split(",") if p.strip()]
-        cids: list[str] | None = None
-        if args.cases is not None:
-            cids = [c.strip() for c in args.cases.split(",") if c.strip()]
-            if not cids:
-                print("No valid case IDs supplied to --cases.", file=sys.stderr)
-                return 1
+        try:
+            cids = _parse_case_ids_arg(args.cases)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         summary = execute_benchmark(
             repo_root=root,
             store=store,
@@ -223,11 +237,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "report":
         provs = [p.strip() for p in args.providers.split(",") if p.strip()]
-        cids = (
-            [c.strip().zfill(2) for c in args.cases.split(",") if c.strip()]
-            if args.cases
-            else [c.case_id for c in load_cases(root)]
-        )
+        all_case_ids = [c.case_id for c in load_cases(root)]
+        try:
+            parsed_cids = _parse_case_ids_arg(args.cases, valid_ids=set(all_case_ids))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        cids = parsed_cids if parsed_cids is not None else all_case_ids
         out_dir = args.output_dir or (root / "results")
         paths = generate_reports(
             store=store,

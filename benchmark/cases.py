@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 
 from benchmark.models import CaseSpec, ContextMode, IsolatedReviewInput
@@ -47,8 +49,6 @@ def _normalize_diff_path(raw: str) -> str:
         path = path[1:-1]
     if "\t" in path:
         path = path.split("\t", 1)[0]
-    if path.startswith(("a/", "b/")):
-        path = path[2:]
     return path
 
 
@@ -95,6 +95,34 @@ def resolve_ref_sha(repo_root: Path, *candidates: str) -> str:
     return ""
 
 
+def _read_regular_file_no_symlinks(root: Path, rel_path: str) -> str | None:
+    """Read a regular file under root without following symlinks in any path component."""
+    root_resolved = root.resolve()
+    current = root_resolved
+    parts = Path(rel_path).parts
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise AssertionError(f"Symlink disallowed in working-tree baseline path: {rel_path}")
+        if not current.exists():
+            return None
+    resolved = current.resolve()
+    if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+        raise AssertionError(f"Unsafe baseline file path: {rel_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(current, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AssertionError(f"Non-regular file disallowed in baseline path: {rel_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def load_base_files(repo_root: Path, base_sha: str | None = None) -> dict[str, str]:
     """Load strictly the app-only baseline files (never benchmark or answer files)."""
     if base_sha:
@@ -115,12 +143,10 @@ def load_base_files(repo_root: Path, base_sha: str | None = None) -> dict[str, s
                 files[rel] = content
                 continue
         # Fallback to working tree app files (never benchmark README.md; use docs/report-service.md)
-        if rel == "README.md":
-            report_readme = repo_root / "docs" / "report-service.md"
-            if report_readme.exists():
-                files[rel] = report_readme.read_text(encoding="utf-8")
-        elif (repo_root / rel).exists():
-            files[rel] = (repo_root / rel).read_text(encoding="utf-8")
+        src_rel = "docs/report-service.md" if rel == "README.md" else rel
+        content = _read_regular_file_no_symlinks(repo_root, src_rel)
+        if content is not None:
+            files[rel] = content
     return files
 
 

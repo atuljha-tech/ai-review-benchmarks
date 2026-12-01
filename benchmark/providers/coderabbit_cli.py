@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 
 from benchmark.models import (
@@ -16,6 +17,7 @@ from benchmark.providers.base import (
     ProviderReadiness,
     ReviewerProvider,
     build_base_attempt,
+    redact_secrets,
     run_cli_in_isolated_repo,
 )
 
@@ -81,6 +83,7 @@ class CodeRabbitCLIProvider(ReviewerProvider):
         if proc is None:
             return attempt
 
+        secrets = [os.environ[k] for k in CODERABBIT_ALLOWED_ENV_VARS if k in os.environ]
         attempt.raw_response = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
         combined = f"{proc.stdout}\n{proc.stderr}".lower()
         if proc.returncode != 0:
@@ -90,7 +93,7 @@ class CodeRabbitCLIProvider(ReviewerProvider):
                 attempt.status = AttemptStatus.QUOTA_STOPPED
             else:
                 attempt.status = AttemptStatus.FAILED
-            attempt.error = (proc.stderr or proc.stdout).strip()[:500]
+            attempt.error = redact_secrets((proc.stderr or proc.stdout).strip(), secrets)[:500]
             attempt.completed_at = utc_now_iso()
             return attempt
 

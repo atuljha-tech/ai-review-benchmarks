@@ -581,3 +581,140 @@ def test_llm_api_provider_records_timeout_as_timed_out():
     assert calls["n"] == 1
     assert attempt.status == AttemptStatus.TIMED_OUT
     assert "timed out" in (attempt.error or "").lower()
+
+
+def test_cli_setup_git_excludes_credentials_and_proofline_handles_bad_args_and_bool_line(monkeypatch):
+    monkeypatch.setenv("PROOFLINE_API_KEY", "pl-secret-xyz")
+    monkeypatch.setenv("CODERABBIT_API_KEY", "cr-secret-xyz")
+    git_envs: list[dict[str, str]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            git_envs.append(dict(kwargs.get("env") or {}))
+            return real_run(cmd, *args, **kwargs)
+        if cmd and cmd[0] == "/bin/pl":
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=json.dumps({"findings": [{"file": "reports.py", "line": True, "summary": "ok"}]}),
+                stderr="",
+            )
+        if cmd and cmd[0] == "/bin/cr":
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=1,
+                stdout="",
+                stderr="error using cr-secret-xyz",
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("benchmark.providers.base.subprocess.run", spy_run)
+    inp = IsolatedReviewInput(
+        "01",
+        "Title",
+        "Body",
+        "",
+        "base",
+        "head",
+        ContextMode.CODE_ONLY,
+        base_files={"reports.py": "x = 1\n"},
+    )
+
+    pl = ProoflineCLIProvider(binary="/bin/pl")
+    att = pl.run_review(inp, AttemptContext(run_id="r-bool"))
+    assert att.status == AttemptStatus.COMPLETED
+    assert att.findings[0].line is None
+    assert git_envs and all("PROOFLINE_API_KEY" not in e for e in git_envs)
+
+    cr = CodeRabbitCLIProvider(binary="/bin/cr")
+    cr_att = cr.run_review(inp, AttemptContext(run_id="r-cr-redact"))
+    assert cr_att.status == AttemptStatus.FAILED
+    assert "cr-secret-xyz" not in (cr_att.error or "")
+    assert "[REDACTED]" in (cr_att.error or "")
+
+    # Unmatched quote in PROOFLINE_CLI_ARGS must return FAILED instead of crashing batch
+    monkeypatch.setenv("PROOFLINE_CLI_ARGS", '--flag "unclosed')
+    bad_args_att = pl.run_review(inp, AttemptContext(run_id="r-bad-args"))
+    assert bad_args_att.status == AttemptStatus.FAILED
+    assert "Invalid PROOFLINE_CLI_ARGS" in (bad_args_att.error or "")
+    assert bad_args_att.completed_at is not None
+
+
+def test_llm_parser_ignores_boolean_lines_and_handles_empty_refusal_response():
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "content_filter", "message": {"content": None, "refusal": "policy"}}]},
+        )
+
+    prov = LLMAPIReviewerProvider(
+        spec=LLM_BACKEND_SPECS["openai_reviewer"],
+        api_key="sk-test",
+        client=httpx.Client(transport=httpx.MockTransport(empty_handler)),
+        sleep_fn=lambda _: None,
+    )
+    inp = IsolatedReviewInput("01", "Title", "Body", "diff", "base", "head", ContextMode.CODE_ONLY)
+    failed = prov.run_review(inp, AttemptContext(run_id="r-empty"))
+    assert failed.status == AttemptStatus.FAILED
+    assert "content_filter" in (failed.error or "")
+
+    def bool_line_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "comment",
+                                    "findings": [{"file_path": "reports.py", "line": True, "summary": "Bug"}],
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    prov_bool = LLMAPIReviewerProvider(
+        spec=LLM_BACKEND_SPECS["openai_reviewer"],
+        api_key="sk-test",
+        client=httpx.Client(transport=httpx.MockTransport(bool_line_handler)),
+        sleep_fn=lambda _: None,
+    )
+    ok = prov_bool.run_review(inp, AttemptContext(run_id="r-bool-llm"))
+    assert ok.status == AttemptStatus.COMPLETED
+    assert ok.findings[0].line is None
+
+
+def test_github_pr_polling_follows_pagination():
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls"):
+            return httpx.Response(200, json=[_pr_payload()])
+        if path.endswith("/pulls/7/reviews"):
+            page = int(request.url.params.get("page", "1"))
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json=[{"id": i, "commit_id": "head", "user": {"login": "other"}, "state": "COMMENTED", "body": "x"} for i in range(1, 101)],
+                )
+            return httpx.Response(
+                200,
+                json=[{"id": 101, "commit_id": "head", "user": {"login": "proofline[bot]"}, "state": "CHANGES_REQUESTED", "body": "Found on page 2"}],
+            )
+        return httpx.Response(200, json=[])
+
+    provider = GitHubPRReviewerProvider(
+        spec=GITHUB_APP_SPECS["proofline"],
+        token="tok",
+        repo_slug="u/r",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep_fn=lambda _: None,
+    )
+    inp = IsolatedReviewInput("01", "Title", "Body", "diff", "base", "head", ContextMode.CODE_ONLY)
+    att = provider.run_review(inp, AttemptContext(run_id="r-page"))
+    assert att.status == AttemptStatus.COMPLETED
+    assert [f.raw_text for f in att.findings] == ["Found on page 2"]

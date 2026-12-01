@@ -77,6 +77,12 @@ CREATE INDEX IF NOT EXISTS idx_judgments_attempt
 """
 
 
+def _sanitize_utf8_text(val: str | None) -> str | None:
+    if val is None:
+        return None
+    return val.encode("utf-8", errors="replace").decode("utf-8")
+
+
 _SAFE_PATH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -145,7 +151,7 @@ class BenchmarkStore:
 
         run_dir.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
-            json.dumps(attempt.raw_response, indent=2, ensure_ascii=False, default=str) + "\n",
+            json.dumps(attempt.raw_response, indent=2, ensure_ascii=True, default=str) + "\n",
             encoding="utf-8",
         )
         return str(out_path)
@@ -194,11 +200,13 @@ class BenchmarkStore:
                     attempt.started_at,
                     attempt.completed_at,
                     attempt.status.value,
-                    attempt.error,
-                    json.dumps(attempt.quota_info, sort_keys=True),
+                    _sanitize_utf8_text(attempt.error),
+                    json.dumps(attempt.quota_info, sort_keys=True, ensure_ascii=True),
                     attempt.raw_response_path,
-                    json.dumps(attempt.raw_response, default=str) if attempt.raw_response is not None else None,
-                    json.dumps([vars(f) for f in attempt.findings], ensure_ascii=False),
+                    json.dumps(attempt.raw_response, default=str, ensure_ascii=True)
+                    if attempt.raw_response is not None
+                    else None,
+                    json.dumps([vars(f) for f in attempt.findings], ensure_ascii=True),
                 ),
             )
             conn.commit()
@@ -311,6 +319,12 @@ class BenchmarkStore:
                     verification_evidence, raw_excerpt, is_critical
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(judgment_id) DO UPDATE SET
+                    attempt_id = excluded.attempt_id,
+                    provider = excluded.provider,
+                    case_id = excluded.case_id,
+                    context_mode = excluded.context_mode,
+                    finding_id = excluded.finding_id,
+                    expected_defect_id = excluded.expected_defect_id,
                     label = excluded.label,
                     rationale = excluded.rationale,
                     verification_evidence = excluded.verification_evidence,

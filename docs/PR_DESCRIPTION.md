@@ -27,10 +27,11 @@ Without strict context isolation, retry deduplication, and executable verificati
 
 ## How It Was Tested & Verified
 
-- `python3 -m pytest -v` (all unit & integration tests)
+- `python3 -m pytest -v` (40 passed)
 - `python3 -m benchmark.cli verify-cases` (programmatic SQLite reproductions of Cases `01`–`08`)
 - `python3 aws/deploy.py package --output /tmp/review-bench-stack.json && python3 aws/deploy.py smoke --template /tmp/review-bench-stack.json`
 - CI check run on this PR (`.github/workflows/check.yml`)
+- Proofline PR #1 self-review findings audited and addressed across commits `9c296c7`, `fa761d7`, and follow-up fixes
 
 ## How to Reproduce
 
@@ -43,7 +44,5 @@ python3 -m benchmark.cli providers
 
 ## Remaining / External Steps
 
-*(Update this section with live run links and receipts once external accounts/apps are authorized):*
-- Live Proofline / CodeRabbit / Greptile isolated repo PR runs
-- Live Proofline review evaluation on this PR
-- Live AWS OIDC deployment receipt (`aws.yml`)
+- Live Proofline / CodeRabbit / Greptile isolated repo PR runs (awaiting `GITHUB_TOKEN`, per-provider repo provisioning, and GitHub App / API credentials)
+- Live AWS OIDC deployment receipt (`.github/workflows/aws.yml` / `aws/deploy.py deploy`)

@@ -97,6 +97,8 @@ class ProviderScorecard:
     f1: float | None
     findings_per_completed_review: float | None
     completed_case_ids: list[str]
+    precision_lower_bound: float | None = None
+    precision_upper_bound: float | None = None
 
 
 def select_primary_attempt(attempts: list[ReviewAttempt]) -> ReviewAttempt | None:
@@ -180,6 +182,16 @@ def compute_provider_scorecard(
     )
 
     precision = tp / (tp + fp) if (tp + fp) > 0 else None
+    precision_lower = (
+        tp / (tp + fp + uncertain)
+        if uncertain > 0 and (tp + fp + uncertain) > 0
+        else None
+    )
+    precision_upper = (
+        (tp + uncertain) / (tp + fp + uncertain)
+        if uncertain > 0 and (tp + fp + uncertain) > 0
+        else None
+    )
     recall = tp_expected / (tp_expected + fn) if (tp_expected + fn) > 0 else None
     f1 = (
         (2 * precision * recall / (precision + recall))
@@ -209,6 +221,8 @@ def compute_provider_scorecard(
         duplicate=duplicate,
         missed_critical=missed_critical,
         precision=precision,
+        precision_lower_bound=precision_lower,
+        precision_upper_bound=precision_upper,
         recall=recall,
         f1=f1,
         findings_per_completed_review=findings_per_review,

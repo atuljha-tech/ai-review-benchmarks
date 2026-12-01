@@ -92,17 +92,18 @@ While Cases `07` and `08` are clean on `pilot/base`, Case `08` exposes a subtle 
 
 ## 11. Proofline Self-Review Assessment
 
-**Status:** **VERIFIED (PR #1 Reviews Addressed).** Proofline (`prooflinedev[bot]`) reviewed `atuljha-tech/ai-review-benchmarks#1` across two commits:
+**Status:** **VERIFIED (PR #1 Reviews Addressed).** Proofline (`prooflinedev[bot]`) reviewed `atuljha-tech/ai-review-benchmarks#1` across three commits:
 1. **Commit `996e0d2` (27 findings: 10 inline `Serious` + 17 `Warning`):** 22 distinct genuine findings fixed (5 duplicates consolidated) in commit `9c296c7`.
-2. **Commit `9c296c7` (11 new findings: 5 `Serious` + 6 `Warning`; 10 earlier inline threads remained open pending thread resolution):** All 11 new findings were verified as genuine and fixed: path-traversal guards in `BenchmarkStore.save_raw_artifact`, blob + commit-message grading-marker scanning in `_verify_isolated_history`, remote branch/tag/PR cleanliness checks before reusing an existing private repository, pre-flight payload + local history validation before creating/pushing in `open_case_prs`, polling-read retry isolation in `GitHubPRReviewerProvider` so transient retries never re-snapshot or re-post triggers, `httpx.TimeoutException` -> `AttemptStatus.TIMED_OUT` handling in `LLMAPIReviewerProvider`, rejecting unknown `--cases` IDs and trailing-comma blank IDs before creating a run, sharing `has_completed_terminal_review` with `manual_import` to reject in-progress placeholder reviews, and documenting `pilot/*` ref fetching + `GITHUB_TOKEN` permissions in `README.md` and `docs/add_provider.md`.
+2. **Commit `9c296c7` (11 new findings: 5 `Serious` + 6 `Warning`):** All 11 new findings verified and fixed in commit `fa761d7`.
+3. **Commit `fa761d7` (19 findings: 6 `Serious` + 13 `Warning`, including 1 carried-over finding already fixed in `fa761d7` and 1 duplicate pair):** Fixed all remaining genuine issues: updating `finding_id`/`expected_defect_id` in `upsert_judgment` on conflict, `ensure_ascii=True` + surrogate sanitization for SQLite/raw JSON persistence, catching malformed `shlex.split` errors in `PROOFLINE_CLI_ARGS`, symlink-free working-tree reads (`_read_regular_file_no_symlinks`), exact `-p0` diff-path validation + post-apply workspace file verification, credential-free `git` setup env separated from reviewer CLI env, `redact_secrets` on CLI error summaries, rejecting boolean `line` values in both CLI and LLM parsers, reporting actionable empty/refusal reasons in `LLMAPIReviewerProvider`, GitHub REST pagination in polling and `_verify_remote_repo_clean`, validating PR title/body/refs in `open_case_prs`, running `ensure_private_repo` in standalone `push_isolated_pilot_branches`, upfront provider validation in `execute_benchmark`, rejecting blank/unknown `--cases` in `cli.py report`, and emitting `precision_lower_bound`/`precision_upper_bound` sensitivity bounds in JSON/CSV/Markdown reports.
 
 ## 12. CI and Deployment Evidence
 
 - **Local Packaging & Smoke Verification (VERIFIED):**
   - `python3 aws/deploy.py package --output /tmp/review-bench-stack.json` -> exited `0`.
   - `python3 aws/deploy.py smoke --template /tmp/review-bench-stack.json` -> exited `0`, returning commit `79d03777827b88aa23ee9309ebefab5f9766cd09`, `request_id: "local-smoke"`, `delivered_this_run: 1`, `receipt_at: 101`, `summary: {"delivered": 1, "pending": 0}`.
-- **Local Test Suite (VERIFIED):** `python3 -m pytest -v` -> 32 passed.
-- **GitHub Actions CI (`.github/workflows/check.yml`):** Configured to run both starter packaging/smoke checks and `pytest` + `verify-cases` (passed on `996e0d2` and `9c296c7` on `atuljha-tech/ai-review-benchmarks` PR #1).
+- **Local Test Suite (VERIFIED):** `python3 -m pytest -v` -> 40 passed.
+- **GitHub Actions CI (`.github/workflows/check.yml`):** Configured to run both starter packaging/smoke checks and `pytest` + `verify-cases` (passed on `996e0d2`, `9c296c7`, and `fa761d7` on `atuljha-tech/ai-review-benchmarks` PR #1).
 - **Live AWS Lambda Deployment (`aws/deploy.py deploy` / `verify` / `delete`):** **PENDING** AWS CLI v2 installation (`aws not found` locally) and user AWS account / OIDC configuration.
 
 ## 13. Limitations & Threats to Validity

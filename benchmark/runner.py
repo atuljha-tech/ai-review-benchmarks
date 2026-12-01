@@ -52,7 +52,13 @@ def execute_benchmark(
         wanted_ids = known_ids
     selected_cases = [c for c in all_cases if c.case_id in wanted_ids]
     modes = list(context_modes)
-    prov_list = list(provider_names)
+    prov_list = [p.strip() for p in provider_names if p.strip()]
+    if not prov_list:
+        raise ValueError("No providers selected.")
+    resolved_providers = {
+        pname: (providers_override or {}).get(pname) or get_provider(pname)
+        for pname in prov_list
+    }
 
     store.create_run(
         run_id=run_id,
@@ -71,7 +77,7 @@ def execute_benchmark(
     attempts: list[ReviewAttempt] = []
 
     for pname in prov_list:
-        provider = (providers_override or {}).get(pname) or get_provider(pname)
+        provider = resolved_providers[pname]
         halted_for_quota = False
 
         for case in selected_cases:

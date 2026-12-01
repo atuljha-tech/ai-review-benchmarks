@@ -149,3 +149,26 @@ def test_scorecard_and_matrix_use_same_primary_attempt_selection():
     assert sc.failed == 0
     assert matrix["p1"]["01"]["status"] == "completed"
     assert matrix["p1"]["01"]["attempt_id"] == "p1-01-ok"
+
+
+def test_precision_sensitivity_bounds_computed_and_reported(tmp_path: Path):
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    att = _att("p1", "01", AttemptStatus.COMPLETED)
+    store.upsert_attempt(att)
+    judgments = [
+        FindingJudgment("j1", att.attempt_id, "p1", "01", ContextMode.CODE_ONLY, "f1", "DEF-01", FindingLabel.TRUE_POSITIVE, "ok", "ev"),
+        FindingJudgment("j2", att.attempt_id, "p1", "01", ContextMode.CODE_ONLY, "f2", None, FindingLabel.FALSE_POSITIVE, "fp", "ev"),
+        FindingJudgment("j3", att.attempt_id, "p1", "01", ContextMode.CODE_ONLY, "f3", None, FindingLabel.UNCERTAIN, "unc", "ev"),
+    ]
+    for j in judgments:
+        store.upsert_judgment(j)
+
+    sc = compute_provider_scorecard("p1", ContextMode.CODE_ONLY, ["01"], [att], judgments)
+    assert sc.precision == 0.5
+    assert round(sc.precision_lower_bound or 0.0, 4) == round(1 / 3, 4)
+    assert round(sc.precision_upper_bound or 0.0, 4) == round(2 / 3, 4)
+
+    paths = generate_reports(store, tmp_path / "out", ["p1"], ["01"])
+    md = paths["markdown"].read_text(encoding="utf-8")
+    assert "PrecBounds" in md
+    assert "[0.333, 0.667]" in md

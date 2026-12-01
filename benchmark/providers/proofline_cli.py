@@ -19,6 +19,8 @@ from benchmark.providers.base import (
     ProviderReadiness,
     ReviewerProvider,
     build_base_attempt,
+    normalize_line_number,
+    redact_secrets,
     run_cli_in_isolated_repo,
 )
 
@@ -79,8 +81,15 @@ class ProoflineCLIProvider(ReviewerProvider):
             return attempt
 
         cmd = [self.binary, "review", "--json"]
-        if os.environ.get("PROOFLINE_CLI_ARGS"):
-            cmd.extend(shlex.split(os.environ["PROOFLINE_CLI_ARGS"]))
+        raw_cli_args = os.environ.get("PROOFLINE_CLI_ARGS")
+        if raw_cli_args:
+            try:
+                cmd.extend(shlex.split(raw_cli_args))
+            except ValueError as exc:
+                attempt.status = AttemptStatus.FAILED
+                attempt.error = f"Invalid PROOFLINE_CLI_ARGS configuration: {exc}"
+                attempt.completed_at = utc_now_iso()
+                return attempt
 
         proc = run_cli_in_isolated_repo(
             provider_name=self.name,
@@ -94,6 +103,7 @@ class ProoflineCLIProvider(ReviewerProvider):
         if proc is None:
             return attempt
 
+        secrets = [os.environ[k] for k in PROOFLINE_ALLOWED_ENV_VARS if k in os.environ]
         attempt.raw_response = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
         combined = f"{proc.stdout}\n{proc.stderr}".lower()
         if proc.returncode != 0:
@@ -103,7 +113,7 @@ class ProoflineCLIProvider(ReviewerProvider):
                 attempt.status = AttemptStatus.QUOTA_STOPPED
             else:
                 attempt.status = AttemptStatus.FAILED
-            attempt.error = (proc.stderr or proc.stdout).strip()[:500]
+            attempt.error = redact_secrets((proc.stderr or proc.stdout).strip(), secrets)[:500]
             attempt.completed_at = utc_now_iso()
             return attempt
 
@@ -144,15 +154,14 @@ class ProoflineCLIProvider(ReviewerProvider):
                     )
                     attempt.completed_at = utc_now_iso()
                     return attempt
-                line_val = item.get("line")
                 findings.append(
                     ExtractedFinding(
                         finding_id=f"pl-cli-{idx}",
                         file_path=item.get("file") or item.get("file_path"),
-                        line=line_val if isinstance(line_val, int) else None,
+                        line=normalize_line_number(item.get("line")),
                         severity=str(item.get("severity", "comment")),
                         summary=str(item.get("summary") or item.get("message") or "")[:180],
-                        raw_text=json.dumps(item, ensure_ascii=False),
+                        raw_text=json.dumps(item, ensure_ascii=True),
                     )
                 )
 
