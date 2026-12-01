@@ -48,7 +48,7 @@ python3 -m benchmark.cli providers
 ### Running Live Provider Benchmarks (Isolated Private Repos)
 
 1. Review the pre-registered evaluation rules in [Experiment Protocol](docs/protocol.md).
-2. Provision one isolated private repo per GitHub App reviewer (seeded strictly from `pilot/base`, never `main` or `cases/`):
+2. Provision one isolated private repo per GitHub App reviewer (seeded strictly from `pilot/base`, never `main` or `cases/`; existing non-private repositories and histories containing non-app files are rejected):
    ```sh
    export GITHUB_TOKEN="<your-github-pat>"
    python3 -m benchmark.cli provision-repos --owner "<your-github-user>" --repo bench-proofline

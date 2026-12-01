@@ -5,13 +5,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
 import time
-from typing import Callable, TypeVar
+from typing import Callable, Iterable, Mapping, TypeVar
 
+from benchmark.cases import assert_no_leakage
 from benchmark.models import (
     AttemptStatus,
-    ContextMode,
-    ExtractedFinding,
     IsolatedReviewInput,
     ReviewAttempt,
     RunKind,
@@ -20,6 +24,139 @@ from benchmark.models import (
 )
 
 T = TypeVar("T")
+
+SAFE_CLI_BASE_ENV_VARS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+)
+
+_SECRET_URL_RE = re.compile(r"([?&](?:key|token|access_token|api_key)=)[^&\s'\"]+", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(r"(Bearer\s+|x-access-token:)[^\s'\"]+", re.IGNORECASE)
+
+
+def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """Scrub explicit secret strings and URL/header credential patterns from error text."""
+    out = text
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
+    out = _SECRET_URL_RE.sub(r"\1[REDACTED]", out)
+    out = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+def build_cli_env(
+    allowed_vars: tuple[str, ...] = (),
+    source_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal subprocess environment excluding unrelated provider credentials."""
+    src = source_env if source_env is not None else os.environ
+    env: dict[str, str] = {}
+    for key in (*SAFE_CLI_BASE_ENV_VARS, *allowed_vars):
+        if key in src:
+            env[key] = src[key]
+    return env
+
+
+def _decode_stream(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def run_cli_in_isolated_repo(
+    provider_name: str,
+    review_input: IsolatedReviewInput,
+    ctx: AttemptContext,
+    cmd: list[str],
+    attempt: ReviewAttempt,
+    allowed_env_vars: tuple[str, ...] = (),
+    stage_patch: bool = False,
+) -> subprocess.CompletedProcess[str] | None:
+    """Create a clean temporary Git repo with isolated baseline+patch and run a CLI command.
+
+    Returns CompletedProcess on command exit (0 or non-zero). On timeout or setup failure,
+    populates `attempt` with a terminal status (`TIMED_OUT` or `FAILED`) and returns None.
+    """
+    assert_no_leakage(review_input)
+    cli_env = build_cli_env(allowed_vars=allowed_env_vars)
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        work_resolved = work.resolve()
+        for rel, body in review_input.base_files.items():
+            dest = (work / rel).resolve()
+            if work_resolved not in dest.parents and dest != work_resolved:
+                raise AssertionError(f"Path escape in base_files: {rel}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(body, encoding="utf-8")
+
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=work, check=True, env=cli_env)
+            subprocess.run(["git", "config", "user.email", "bench@example.invalid"], cwd=work, check=True, env=cli_env)
+            subprocess.run(["git", "config", "user.name", "Bench"], cwd=work, check=True, env=cli_env)
+            subprocess.run(["git", "add", "."], cwd=work, check=True, env=cli_env)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=work, check=True, env=cli_env)
+            if review_input.diff.strip():
+                patch_file = work / ".bench.patch"
+                patch_file.write_text(review_input.diff, encoding="utf-8")
+                subprocess.run(["git", "apply", "-p0", str(patch_file)], cwd=work, check=True, env=cli_env)
+                patch_file.unlink()
+            if stage_patch:
+                subprocess.run(["git", "add", "."], cwd=work, check=True, env=cli_env)
+
+            return subprocess.run(
+                cmd,
+                cwd=work,
+                capture_output=True,
+                text=True,
+                timeout=ctx.timeout_seconds,
+                env=cli_env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            attempt.status = AttemptStatus.TIMED_OUT
+            attempt.error = f"{provider_name} timed out after {ctx.timeout_seconds}s"
+            attempt.raw_response = {
+                "timeout_seconds": ctx.timeout_seconds,
+                "stdout": _decode_stream(exc.stdout),
+                "stderr": _decode_stream(exc.stderr),
+            }
+            attempt.completed_at = utc_now_iso()
+            return None
+        except (subprocess.SubprocessError, OSError) as exc:
+            attempt.status = AttemptStatus.FAILED
+            attempt.error = redact_secrets(str(exc))[:500]
+            attempt.completed_at = utc_now_iso()
+            return None
 
 
 class TransientProviderError(RuntimeError):
@@ -120,6 +257,7 @@ def build_base_attempt(
 
 def format_isolated_review_prompt(review_input: IsolatedReviewInput) -> str:
     """Render an identical, answer-key-free review prompt for CLI or API reviewers."""
+    assert_no_leakage(review_input)
     sections = [
         "You are reviewing a pull request on an internal Python/SQLite scheduled-report service.",
         "Focus on correctness bugs, data loss, edge cases, schema/migration risks, and deployment mismatches.",

@@ -8,11 +8,13 @@ import time
 from typing import Any, Callable
 import httpx
 
+from benchmark.cases import assert_no_leakage
 from benchmark.models import (
     AttemptStatus,
     ExtractedFinding,
     IsolatedReviewInput,
     ReviewAttempt,
+    RunKind,
     utc_now_iso,
 )
 from benchmark.providers.base import (
@@ -22,6 +24,7 @@ from benchmark.providers.base import (
     ReviewerProvider,
     TransientProviderError,
     build_base_attempt,
+    redact_secrets,
     run_with_retries,
 )
 
@@ -44,6 +47,8 @@ NON_ACTIONABLE_STATUS_PHRASES = (
     "generating review",
     "walkthrough in progress",
 )
+
+TERMINAL_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,30 @@ def _looks_like_quota_message(text: str) -> bool:
 def _looks_in_progress(text: str) -> bool:
     low = text.lower()
     return any(p in low for p in NON_ACTIONABLE_STATUS_PHRASES)
+
+
+def filter_github_items(
+    items: list[dict[str, Any]],
+    allowed_logins: set[str] | None = None,
+    pinned_head_sha: str | None = None,
+    require_commit_match: bool = False,
+    excluded_ids: set[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Filter GitHub reviews or comments by author login, commit SHA, and seen IDs."""
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if excluded_ids and item.get("id") in excluded_ids:
+            continue
+        if allowed_logins is not None:
+            login = ((item.get("user") or {}).get("login") or "").lower()
+            if login not in allowed_logins:
+                continue
+        if require_commit_match and pinned_head_sha:
+            commit_id = item.get("commit_id") or item.get("original_commit_id")
+            if commit_id != pinned_head_sha:
+                continue
+        out.append(item)
+    return out
 
 
 def extract_findings_from_github_payload(
@@ -170,6 +199,48 @@ def extract_findings_from_github_payload(
     return findings
 
 
+def _expected_branch(review_input: IsolatedReviewInput) -> str:
+    if review_input.context_mode.value == "with_snapshot":
+        return f"pilot/{review_input.case_id}-snapshot"
+    return f"pilot/{review_input.case_id}"
+
+
+def _pinned_sha(sha: str, placeholder: str) -> str | None:
+    return sha if sha and sha != placeholder else None
+
+
+def _verify_pr_matches_input(pr: dict[str, Any], review_input: IsolatedReviewInput) -> None:
+    expected_head_branch = _expected_branch(review_input)
+    base_info = pr.get("base") or {}
+    head_info = pr.get("head") or {}
+
+    if base_info.get("ref") != "pilot/base":
+        raise ValueError(
+            f"PR #{pr.get('number')} base ref '{base_info.get('ref')}' != 'pilot/base'."
+        )
+    if head_info.get("ref") != expected_head_branch:
+        raise ValueError(
+            f"PR #{pr.get('number')} head ref '{head_info.get('ref')}' != '{expected_head_branch}'."
+        )
+
+    pinned_base = _pinned_sha(review_input.base_sha, "pilot/base")
+    if pinned_base and base_info.get("sha") != pinned_base:
+        raise ValueError(
+            f"PR #{pr.get('number')} base SHA '{base_info.get('sha')}' != pinned '{pinned_base}'."
+        )
+
+    pinned_head = _pinned_sha(review_input.head_sha, f"case-{review_input.case_id}")
+    if pinned_head and head_info.get("sha") != pinned_head:
+        raise ValueError(
+            f"PR #{pr.get('number')} head SHA '{head_info.get('sha')}' != pinned '{pinned_head}'."
+        )
+
+    if (pr.get("title") or "").strip() != review_input.title.strip():
+        raise ValueError(f"PR #{pr.get('number')} title does not match isolated case input.")
+    if (pr.get("body") or "").strip() != review_input.body.strip():
+        raise ValueError(f"PR #{pr.get('number')} body does not match isolated case input.")
+
+
 class GitHubPRReviewerProvider(ReviewerProvider):
     """Executes real PR reviews via GitHub REST API on an isolated repository."""
 
@@ -208,7 +279,9 @@ class GitHubPRReviewerProvider(ReviewerProvider):
         try:
             resp = client.request(method, url, headers=self._headers(), timeout=30.0, **kwargs)
         except httpx.HTTPError as exc:
-            raise TransientProviderError(f"GitHub HTTP transport error: {exc}") from exc
+            raise TransientProviderError(
+                redact_secrets(f"GitHub HTTP transport error: {exc}", [self._token])
+            ) from exc
         if resp.status_code in (500, 502, 503, 504):
             raise TransientProviderError(f"GitHub transient {resp.status_code}: {resp.text[:200]}")
         if resp.status_code == 403 and "rate limit" in resp.text.lower():
@@ -247,9 +320,7 @@ class GitHubPRReviewerProvider(ReviewerProvider):
         client: httpx.Client,
         review_input: IsolatedReviewInput,
     ) -> dict[str, Any]:
-        branch = f"pilot/{review_input.case_id}"
-        if review_input.context_mode.value == "with_snapshot":
-            branch = f"pilot/{review_input.case_id}-snapshot"
+        branch = _expected_branch(review_input)
         owner = self._repo_slug.split("/", 1)[0]
         existing = self._request(
             client,
@@ -258,8 +329,10 @@ class GitHubPRReviewerProvider(ReviewerProvider):
             params={"state": "open", "head": f"{owner}:{branch}"},
         )
         if existing:
-            return existing[0]
-        return self._request(
+            pr = existing[0]
+            _verify_pr_matches_input(pr, review_input)
+            return pr
+        created = self._request(
             client,
             "POST",
             f"/repos/{self._repo_slug}/pulls",
@@ -270,33 +343,78 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                 "base": "pilot/base",
             },
         )
+        _verify_pr_matches_input(created, review_input)
+        return created
 
-    def _filter_bot(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        allowed = {b.lower() for b in self.spec.bot_logins}
-        return [
-            item
-            for item in items
-            if ((item.get("user") or {}).get("login") or "").lower() in allowed
-        ]
+    def _allowed_logins(self) -> set[str]:
+        return {b.lower() for b in self.spec.bot_logins}
+
+    def _fetch_pr_bot_activity(
+        self,
+        client: httpx.Client,
+        pr_number: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        allowed = self._allowed_logins()
+        reviews = filter_github_items(
+            self._request(client, "GET", f"/repos/{self._repo_slug}/pulls/{pr_number}/reviews"),
+            allowed_logins=allowed,
+        )
+        review_comments = filter_github_items(
+            self._request(client, "GET", f"/repos/{self._repo_slug}/pulls/{pr_number}/comments"),
+            allowed_logins=allowed,
+        )
+        issue_comments = filter_github_items(
+            self._request(client, "GET", f"/repos/{self._repo_slug}/issues/{pr_number}/comments"),
+            allowed_logins=allowed,
+        )
+        return reviews, review_comments, issue_comments
 
     def _poll_first_response(
         self,
         client: httpx.Client,
         pr_number: int,
+        review_input: IsolatedReviewInput,
         ctx: AttemptContext,
     ) -> tuple[dict[str, Any], list[ExtractedFinding]]:
         deadline = self._monotonic() + ctx.timeout_seconds
         triggered_comment = False
+        pinned_head = _pinned_sha(review_input.head_sha, f"case-{review_input.case_id}")
+
+        seen_review_ids: set[Any] = set()
+        seen_rc_ids: set[Any] = set()
+        seen_ic_ids: set[Any] = set()
+
+        if ctx.run_kind == RunKind.REPEAT:
+            init_reviews, init_rc, init_ic = self._fetch_pr_bot_activity(client, pr_number)
+            seen_review_ids = {r.get("id") for r in init_reviews if r.get("id") is not None}
+            seen_rc_ids = {c.get("id") for c in init_rc if c.get("id") is not None}
+            seen_ic_ids = {ic.get("id") for ic in init_ic if ic.get("id") is not None}
+            if self.spec.trigger_comment:
+                self._request(
+                    client,
+                    "POST",
+                    f"/repos/{self._repo_slug}/issues/{pr_number}/comments",
+                    json={"body": self.spec.trigger_comment},
+                )
+                triggered_comment = True
 
         while True:
-            reviews = self._filter_bot(
-                self._request(client, "GET", f"/repos/{self._repo_slug}/pulls/{pr_number}/reviews")
+            raw_reviews, raw_rc, raw_ic = self._fetch_pr_bot_activity(client, pr_number)
+            reviews = filter_github_items(
+                raw_reviews,
+                pinned_head_sha=pinned_head,
+                require_commit_match=bool(pinned_head),
+                excluded_ids=seen_review_ids,
             )
-            review_comments = self._filter_bot(
-                self._request(client, "GET", f"/repos/{self._repo_slug}/pulls/{pr_number}/comments")
+            review_comments = filter_github_items(
+                raw_rc,
+                pinned_head_sha=pinned_head,
+                require_commit_match=bool(pinned_head),
+                excluded_ids=seen_rc_ids,
             )
-            issue_comments = self._filter_bot(
-                self._request(client, "GET", f"/repos/{self._repo_slug}/issues/{pr_number}/comments")
+            issue_comments = filter_github_items(
+                raw_ic,
+                excluded_ids=seen_ic_ids,
             )
 
             all_texts = [
@@ -311,10 +429,8 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                     )
 
             findings = extract_findings_from_github_payload(reviews, review_comments, issue_comments)
-            # Consider complete if a terminal PR review exists (APPROVED/COMMENTED/CHANGES_REQUESTED)
-            # or actionable inline/issue comments arrived without only "in progress" status.
             has_terminal_review = any(
-                (r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
+                (r.get("state") in TERMINAL_REVIEW_STATES)
                 and not _looks_in_progress(r.get("body") or "")
                 for r in reviews
             )
@@ -322,6 +438,8 @@ class GitHubPRReviewerProvider(ReviewerProvider):
                 raw_payload = {
                     "pr_number": pr_number,
                     "repo": self._repo_slug,
+                    "base_sha": review_input.base_sha,
+                    "head_sha": review_input.head_sha,
                     "bot_logins": list(self.spec.bot_logins),
                     "reviews": reviews,
                     "review_comments": review_comments,
@@ -346,6 +464,7 @@ class GitHubPRReviewerProvider(ReviewerProvider):
             self._sleep(ctx.poll_interval_seconds)
 
     def run_review(self, review_input: IsolatedReviewInput, ctx: AttemptContext) -> ReviewAttempt:
+        assert_no_leakage(review_input)
         readiness = self.check_readiness()
         pr_ref = f"{self._repo_slug or 'unconfigured'}#pending"
         attempt = build_base_attempt(
@@ -365,11 +484,11 @@ class GitHubPRReviewerProvider(ReviewerProvider):
         def _execute() -> tuple[dict[str, Any], list[ExtractedFinding], str]:
             if self._client is not None:
                 pr = self._find_or_create_pr(self._client, review_input)
-                raw_payload, findings = self._poll_first_response(self._client, pr["number"], ctx)
+                raw_payload, findings = self._poll_first_response(self._client, pr["number"], review_input, ctx)
                 return raw_payload, findings, f"{self._repo_slug}#{pr['number']}"
             with httpx.Client() as client:
                 pr = self._find_or_create_pr(client, review_input)
-                raw_payload, findings = self._poll_first_response(client, pr["number"], ctx)
+                raw_payload, findings = self._poll_first_response(client, pr["number"], review_input, ctx)
                 return raw_payload, findings, f"{self._repo_slug}#{pr['number']}"
 
         try:
@@ -384,16 +503,16 @@ class GitHubPRReviewerProvider(ReviewerProvider):
             attempt.completed_at = utc_now_iso()
         except QuotaExceededError as exc:
             attempt.status = AttemptStatus.QUOTA_STOPPED
-            attempt.error = str(exc)
+            attempt.error = redact_secrets(str(exc), [self._token])
             attempt.quota_info = exc.quota_info
             attempt.completed_at = utc_now_iso()
         except TimeoutError as exc:
             attempt.status = AttemptStatus.TIMED_OUT
-            attempt.error = str(exc)
+            attempt.error = redact_secrets(str(exc), [self._token])
             attempt.completed_at = utc_now_iso()
         except Exception as exc:
             attempt.status = AttemptStatus.FAILED
-            attempt.error = str(exc)
+            attempt.error = redact_secrets(str(exc), [self._token])
             attempt.completed_at = utc_now_iso()
 
         return attempt

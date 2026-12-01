@@ -10,7 +10,12 @@ import tempfile
 from typing import Any
 import httpx
 
-from benchmark.cases import build_isolated_input, load_cases
+from benchmark.cases import (
+    APP_ONLY_FILES,
+    build_isolated_input,
+    is_allowed_app_path,
+    load_cases,
+)
 from benchmark.models import ContextMode
 
 
@@ -47,6 +52,16 @@ def _github_request(
     return resp.json() if resp.content else None
 
 
+def _require_private_repo_payload(repo_data: dict[str, Any], owner: str, repo_name: str) -> dict[str, Any]:
+    is_private = repo_data.get("private") is True
+    visibility = repo_data.get("visibility")
+    if not is_private or (visibility is not None and visibility != "private"):
+        raise RuntimeError(
+            f"Refusing to provision benchmark cases into non-private repository {owner}/{repo_name}."
+        )
+    return repo_data
+
+
 def ensure_private_repo(token: str, owner: str, repo_name: str) -> dict[str, Any]:
     """Create a private GitHub repository under the authenticated user or org if absent."""
     with httpx.Client() as client:
@@ -56,7 +71,10 @@ def ensure_private_repo(token: str, owner: str, repo_name: str) -> dict[str, Any
             timeout=20.0,
         )
         if probe.status_code == 200:
-            return probe.json()
+            return _require_private_repo_payload(probe.json(), owner, repo_name)
+        if probe.status_code != 404:
+            probe.raise_for_status()
+
         me = _github_request(client, token, "GET", "/user")
         payload = {
             "name": repo_name,
@@ -65,8 +83,52 @@ def ensure_private_repo(token: str, owner: str, repo_name: str) -> dict[str, Any
             "auto_init": False,
         }
         if me["login"].lower() == owner.lower():
-            return _github_request(client, token, "POST", "/user/repos", json=payload)
-        return _github_request(client, token, "POST", f"/orgs/{owner}/repos", json=payload)
+            created = _github_request(client, token, "POST", "/user/repos", json=payload)
+        else:
+            created = _github_request(client, token, "POST", f"/orgs/{owner}/repos", json=payload)
+        return _require_private_repo_payload(created, owner, repo_name)
+
+
+def _verify_isolated_history(bare_repo: Path, base_sha: str) -> None:
+    """Verify every reachable commit in the isolated bare repo contains strictly app-only files."""
+    rev_out = subprocess.check_output(
+        ["git", "-C", str(bare_repo), "rev-list", "--all"],
+        text=True,
+    )
+    commits = [line.strip() for line in rev_out.splitlines() if line.strip()]
+    if not commits:
+        raise RuntimeError("Isolated repository has no commits to push.")
+
+    for commit in commits:
+        tree_out = subprocess.check_output(
+            ["git", "-C", str(bare_repo), "ls-tree", "-r", "--name-only", commit],
+            text=True,
+        )
+        for entry in tree_out.splitlines():
+            if not entry:
+                continue
+            if commit == base_sha:
+                allowed = entry in APP_ONLY_FILES
+            else:
+                allowed = is_allowed_app_path(entry)
+            if not allowed:
+                raise RuntimeError(
+                    f"Refusing to push commit {commit}: non-app file '{entry}' detected in Git history."
+                )
+
+
+def _build_git_askpass(work_dir: Path) -> Path:
+    askpass = work_dir / "git-askpass.sh"
+    askpass.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  Username*|username*) printf '%s\\n' 'x-access-token' ;;\n"
+        "  *) printf '%s\\n' \"$BENCH_GITHUB_TOKEN\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    askpass.chmod(0o700)
+    return askpass
 
 
 def push_isolated_pilot_branches(
@@ -77,12 +139,15 @@ def push_isolated_pilot_branches(
     include_snapshot_branches: bool = True,
 ) -> dict[str, str]:
     """Push ONLY pilot/base and pilot/01..08 commits to an isolated repo (never main/cases/answers)."""
-    remote_url = f"https://x-access-token:{token}@github.com/{owner}/{repo_name}.git"
+    remote_url = f"https://github.com/{owner}/{repo_name}.git"
     cases = load_cases(repo_root)
+    if not cases:
+        raise RuntimeError("No benchmark cases found to provision.")
     pushed_shas: dict[str, str] = {}
 
     with tempfile.TemporaryDirectory() as td:
-        bare = Path(td) / "isolated.git"
+        td_path = Path(td)
+        bare = td_path / "isolated.git"
         subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
         base_sha = cases[0].base_sha
         if not base_sha:
@@ -100,8 +165,40 @@ def push_isolated_pilot_branches(
                 pushed_shas[f"{c.branch_name}-snapshot"] = c.head_sha
 
         subprocess.run(["git", "-C", str(bare), "fetch", "-q", str(repo_root), *fetch_specs], check=True)
+        _verify_isolated_history(bare, base_sha)
         subprocess.run(["git", "-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/pilot/base"], check=True)
-        subprocess.run(["git", "-C", str(bare), "push", "--force", remote_url, "refs/heads/*:refs/heads/*"], check=True)
+
+        askpass = _build_git_askpass(td_path)
+        push_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": td,
+            "GIT_ASKPASS": str(askpass),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "BENCH_GITHUB_TOKEN": token,
+        }
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(bare),
+                "-c",
+                "credential.helper=",
+                "push",
+                "--force",
+                remote_url,
+                "refs/heads/*:refs/heads/*",
+            ],
+            env=push_env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raw_err = (proc.stderr or proc.stdout or "git push failed").strip()
+            safe_err = raw_err.replace(token, "[REDACTED]") if token else raw_err
+            raise RuntimeError(
+                f"Git push to {owner}/{repo_name} failed (exit {proc.returncode}): {safe_err}"
+            )
         pushed_shas["pilot/base"] = base_sha
     return pushed_shas
 

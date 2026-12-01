@@ -184,7 +184,12 @@ class BenchmarkStore:
                 ),
             )
             conn.commit()
-        return attempt
+            row = conn.execute(
+                "SELECT * FROM review_attempts WHERE idempotency_key = ?",
+                (attempt.idempotency_key,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_attempt(row)
 
     def _row_to_attempt(self, row: sqlite3.Row) -> ReviewAttempt:
         findings = [ExtractedFinding(**f) for f in json.loads(row["findings_json"] or "[]")]

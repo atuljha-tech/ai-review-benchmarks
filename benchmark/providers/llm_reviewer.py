@@ -25,6 +25,7 @@ from benchmark.providers.base import (
     TransientProviderError,
     build_base_attempt,
     format_isolated_review_prompt,
+    redact_secrets,
     run_with_retries,
 )
 
@@ -82,9 +83,15 @@ def parse_structured_findings(text: str, prefix: str) -> list[ExtractedFinding]:
     candidate = fence.group(1) if fence else cleaned
     try:
         parsed = json.loads(candidate)
+        if not isinstance(parsed, dict):
+            raise TypeError("Expected JSON object")
         raw_findings = parsed.get("findings", [])
+        if not isinstance(raw_findings, list):
+            raise TypeError("Expected 'findings' list")
         out: list[ExtractedFinding] = []
         for idx, item in enumerate(raw_findings, start=1):
+            if not isinstance(item, dict):
+                continue
             summary = str(item.get("summary") or item.get("details") or "").strip()
             details = str(item.get("details") or summary).strip()
             if not summary:
@@ -186,7 +193,7 @@ class LLMAPIReviewerProvider(ReviewerProvider):
                 url = f"{self.spec.api_url}/{self._model}:generateContent"
                 resp = client.post(
                     url,
-                    params={"key": self._api_key},
+                    headers={"x-goog-api-key": self._api_key},
                     json={
                         "contents": [{"parts": [{"text": prompt}]}],
                         "generationConfig": {"temperature": 0.0},
@@ -196,21 +203,31 @@ class LLMAPIReviewerProvider(ReviewerProvider):
             else:
                 raise ValueError(f"Unsupported dialect: {self.spec.dialect}")
         except httpx.HTTPError as exc:
-            raise TransientProviderError(f"HTTP error: {exc}") from exc
+            raise TransientProviderError(
+                redact_secrets(f"HTTP error: {exc}", [self._api_key])
+            ) from exc
 
         if resp.status_code in (500, 502, 503, 504):
-            raise TransientProviderError(f"Upstream {resp.status_code}: {resp.text[:200]}")
+            raise TransientProviderError(
+                redact_secrets(f"Upstream {resp.status_code}: {resp.text[:200]}", [self._api_key])
+            )
         if resp.status_code == 429:
             low = resp.text.lower()
             if "insufficient_quota" in low or "quota" in low or "billing" in low:
-                raise QuotaExceededError(f"{self.name} quota exhausted", {"status": 429, "body": resp.text[:300]})
+                raise QuotaExceededError(
+                    f"{self.name} quota exhausted",
+                    {"status": 429, "body": redact_secrets(resp.text[:300], [self._api_key])},
+                )
             raise TransientProviderError(f"{self.name} HTTP 429 rate limited")
         if resp.status_code in (401, 402, 403):
             raise QuotaExceededError(
                 f"{self.name} auth/billing error ({resp.status_code})",
-                {"status": resp.status_code, "body": resp.text[:300]},
+                {"status": resp.status_code, "body": redact_secrets(resp.text[:300], [self._api_key])},
             )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                redact_secrets(f"{self.name} HTTP {resp.status_code}: {resp.text[:300]}", [self._api_key])
+            )
         payload = resp.json()
 
         if self.spec.dialect == "openai_compatible":
@@ -257,12 +274,12 @@ class LLMAPIReviewerProvider(ReviewerProvider):
             attempt.completed_at = utc_now_iso()
         except QuotaExceededError as exc:
             attempt.status = AttemptStatus.QUOTA_STOPPED
-            attempt.error = str(exc)
+            attempt.error = redact_secrets(str(exc), [self._api_key])
             attempt.quota_info = exc.quota_info
             attempt.completed_at = utc_now_iso()
         except Exception as exc:
             attempt.status = AttemptStatus.FAILED
-            attempt.error = str(exc)
+            attempt.error = redact_secrets(str(exc), [self._api_key])
             attempt.completed_at = utc_now_iso()
 
         return attempt

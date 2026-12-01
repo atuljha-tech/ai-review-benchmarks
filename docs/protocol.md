@@ -9,7 +9,7 @@
 Every benchmark execution produces one or more `ReviewAttempt` records keyed by:
 
 ```
-(provider, case_id, base_sha, head_sha, context_mode, run_kind)
+(provider, case_id, base_sha, head_sha, context_mode, run_kind, repeat_index)
 ```
 
 Each record captures:
@@ -17,7 +17,7 @@ Each record captures:
 | Field | Description |
 | --- | --- |
 | `attempt_id` | Deterministic identifier for the attempt |
-| `idempotency_key` | SHA-256 of `(provider, case_id, base_sha, head_sha, context_mode, run_kind)` |
+| `idempotency_key` | First 24 hex chars of `SHA-256` over `"|".join([provider, case_id, base_sha, head_sha, context_mode.value, run_kind.value, str(repeat_index)])` (`make_idempotency_key`) |
 | `run_id` | Batch run identifier enabling resume on interruption |
 | `provider` | Distinct reviewer identifier (e.g. `proofline`, `coderabbit`, `greptile`) |
 | `provider_model_or_plan` | Visible model, plan tier, or GitHub App bot login |
@@ -25,8 +25,8 @@ Each record captures:
 | `context_mode` | `code_only` or `with_snapshot` |
 | `base_sha` / `head_sha` | Exact pinned Git commit SHAs |
 | `pr_ref` | GitHub `owner/repo#number` or local branch reference |
-| `trigger` | `github_pr`, `cli`, `api`, or `manual_import` |
-| `run_kind` | `primary` (first run) or `repeat` (intentional variability rerun) |
+| `trigger` | `github_app_pr`, `cli`, `api_byok`, or `manual_import` |
+| `run_kind` | `primary` (first run, `repeat_index=0`) or `repeat` (intentional variability rerun, `repeat_index >= 1`) |
 | `retry_count` | Transient transport/API retries (retries never create duplicate attempts) |
 | `started_at` / `completed_at` | UTC ISO-8601 timestamps |
 | `status` | `completed`, `failed`, `quota_stopped`, `timed_out`, `pending_manual_setup`, `unattempted` |

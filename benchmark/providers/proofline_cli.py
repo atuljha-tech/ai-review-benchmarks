@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+import shlex
 import shutil
-import subprocess
-import tempfile
 
 from benchmark.models import (
     AttemptStatus,
@@ -21,6 +19,15 @@ from benchmark.providers.base import (
     ProviderReadiness,
     ReviewerProvider,
     build_base_attempt,
+    run_cli_in_isolated_repo,
+)
+
+PROOFLINE_ALLOWED_ENV_VARS: tuple[str, ...] = (
+    "PROOFLINE_API_KEY",
+    "PROOFLINE_TOKEN",
+    "PROOFLINE_ORG",
+    "PROOFLINE_HOST",
+    "PROOFLINE_API_URL",
 )
 
 
@@ -71,73 +78,85 @@ class ProoflineCLIProvider(ReviewerProvider):
             attempt.completed_at = utc_now_iso()
             return attempt
 
-        with tempfile.TemporaryDirectory() as td:
-            work = Path(td)
-            for rel, body in review_input.base_files.items():
-                dest = work / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(body, encoding="utf-8")
-            subprocess.run(["git", "init", "-q"], cwd=work, check=True)
-            subprocess.run(["git", "config", "user.email", "bench@example.invalid"], cwd=work, check=True)
-            subprocess.run(["git", "config", "user.name", "Bench"], cwd=work, check=True)
-            subprocess.run(["git", "add", "."], cwd=work, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=work, check=True)
-            patch_file = work / ".bench.patch"
-            patch_file.write_text(review_input.diff, encoding="utf-8")
-            subprocess.run(["git", "apply", "-p0", str(patch_file)], cwd=work, check=True)
-            patch_file.unlink()
+        cmd = [self.binary, "review", "--json"]
+        if os.environ.get("PROOFLINE_CLI_ARGS"):
+            cmd.extend(shlex.split(os.environ["PROOFLINE_CLI_ARGS"]))
 
-            cmd = [self.binary, "review", "--json"]
-            if os.environ.get("PROOFLINE_CLI_ARGS"):
-                cmd.extend(os.environ["PROOFLINE_CLI_ARGS"].split())
-            proc = subprocess.run(
-                cmd,
-                cwd=work,
-                capture_output=True,
-                text=True,
-                timeout=ctx.timeout_seconds,
-            )
-            raw_out = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
-            attempt.raw_response = raw_out
-            combined = f"{proc.stdout}\n{proc.stderr}".lower()
-            if proc.returncode != 0:
-                if "login" in combined or "auth" in combined or "unauthorized" in combined:
-                    attempt.status = AttemptStatus.PENDING_MANUAL_SETUP
-                elif "quota" in combined or "credit" in combined or "limit" in combined:
-                    attempt.status = AttemptStatus.QUOTA_STOPPED
-                else:
-                    attempt.status = AttemptStatus.FAILED
-                attempt.error = (proc.stderr or proc.stdout).strip()[:500]
-                attempt.completed_at = utc_now_iso()
-                return attempt
+        proc = run_cli_in_isolated_repo(
+            provider_name=self.name,
+            review_input=review_input,
+            ctx=ctx,
+            cmd=cmd,
+            attempt=attempt,
+            allowed_env_vars=PROOFLINE_ALLOWED_ENV_VARS,
+            stage_patch=False,
+        )
+        if proc is None:
+            return attempt
 
-            findings: list[ExtractedFinding] = []
-            try:
-                parsed = json.loads(proc.stdout)
-                for idx, item in enumerate(parsed.get("findings", []), start=1):
-                    findings.append(
-                        ExtractedFinding(
-                            finding_id=f"pl-cli-{idx}",
-                            file_path=item.get("file") or item.get("file_path"),
-                            line=item.get("line"),
-                            severity=str(item.get("severity", "comment")),
-                            summary=str(item.get("summary") or item.get("message") or "")[:180],
-                            raw_text=json.dumps(item, ensure_ascii=False),
-                        )
-                    )
-            except json.JSONDecodeError:
-                if proc.stdout.strip():
-                    findings.append(
-                        ExtractedFinding(
-                            finding_id="pl-cli-1",
-                            file_path=None,
-                            line=None,
-                            severity="comment",
-                            summary=proc.stdout.strip().splitlines()[0][:180],
-                            raw_text=proc.stdout.strip(),
-                        )
-                    )
-            attempt.findings = findings
-            attempt.status = AttemptStatus.COMPLETED
+        attempt.raw_response = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        combined = f"{proc.stdout}\n{proc.stderr}".lower()
+        if proc.returncode != 0:
+            if "login" in combined or "auth" in combined or "unauthorized" in combined:
+                attempt.status = AttemptStatus.PENDING_MANUAL_SETUP
+            elif "quota" in combined or "credit" in combined or "limit" in combined:
+                attempt.status = AttemptStatus.QUOTA_STOPPED
+            else:
+                attempt.status = AttemptStatus.FAILED
+            attempt.error = (proc.stderr or proc.stdout).strip()[:500]
             attempt.completed_at = utc_now_iso()
             return attempt
+
+        findings: list[ExtractedFinding] = []
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            if proc.stdout.strip():
+                findings.append(
+                    ExtractedFinding(
+                        finding_id="pl-cli-1",
+                        file_path=None,
+                        line=None,
+                        severity="comment",
+                        summary=proc.stdout.strip().splitlines()[0][:180],
+                        raw_text=proc.stdout.strip(),
+                    )
+                )
+        else:
+            if not isinstance(parsed, dict):
+                attempt.status = AttemptStatus.FAILED
+                attempt.error = (
+                    f"Invalid JSON response from proofline CLI: expected object, got {type(parsed).__name__}"
+                )
+                attempt.completed_at = utc_now_iso()
+                return attempt
+            raw_findings = parsed.get("findings", [])
+            if not isinstance(raw_findings, list):
+                attempt.status = AttemptStatus.FAILED
+                attempt.error = "Invalid JSON response from proofline CLI: 'findings' must be a list"
+                attempt.completed_at = utc_now_iso()
+                return attempt
+            for idx, item in enumerate(raw_findings, start=1):
+                if not isinstance(item, dict):
+                    attempt.status = AttemptStatus.FAILED
+                    attempt.error = (
+                        f"Invalid JSON response from proofline CLI: finding #{idx} must be an object"
+                    )
+                    attempt.completed_at = utc_now_iso()
+                    return attempt
+                line_val = item.get("line")
+                findings.append(
+                    ExtractedFinding(
+                        finding_id=f"pl-cli-{idx}",
+                        file_path=item.get("file") or item.get("file_path"),
+                        line=line_val if isinstance(line_val, int) else None,
+                        severity=str(item.get("severity", "comment")),
+                        summary=str(item.get("summary") or item.get("message") or "")[:180],
+                        raw_text=json.dumps(item, ensure_ascii=False),
+                    )
+                )
+
+        attempt.findings = findings
+        attempt.status = AttemptStatus.COMPLETED
+        attempt.completed_at = utc_now_iso()
+        return attempt

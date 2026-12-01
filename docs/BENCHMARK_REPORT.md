@@ -92,15 +92,17 @@ While Cases `07` and `08` are clean on `pilot/base`, Case `08` exposes a subtle 
 
 ## 11. Proofline Self-Review Assessment
 
-**Status:** **PENDING EXTERNAL EXECUTION.** Awaiting private GitHub repository creation, Proofline GitHub App installation, and opening the candidate PR from `feat/benchmark-harness` -> `main`.
+**Status:** **VERIFIED (PR #1 Review Addressed).** Proofline (`prooflinedev[bot]`) reviewed `atuljha-tech/ai-review-benchmarks#1` at commit `996e0d2` and reported 27 open findings (10 inline `Serious` comments + 17 `Warning` findings on the Proofline Check). Every finding was audited against the codebase:
+- **22 distinct genuine findings fixed:** credential-free `GIT_ASKPASS` Git push + token redaction, `x-goog-api-key` header + error secret redaction for Gemini, strict `pilot/base` + reachable Git-history app-only verification in provisioning, existing non-private repo rejection, full prompt/baseline-content/diff-path leakage checks (`assert_no_leakage`), preserving baseline whitespace (`git show` without `.strip()`), removing `HEAD` and benchmark `README.md` fallbacks, sanitized CLI subprocess environment allowlists, `TimeoutExpired` and malformed-JSON resilience in CLI adapters, returning persisted `attempt_id` on `upsert_attempt` conflict, `pyproject.toml` `setuptools` package discovery, unified primary-attempt selection and subset repeat filtering in `scoring.py`, separating `tp_expected` from unanticipated TPs in Recall/F1, adding `Timeout`/`Unattempted` columns to Markdown scorecards, PR revision/title/body and commit-SHA verification plus fresh repeat triggering in `github_pr.py`, provenance/author/commit checks in `manual_import.py`, and aligning `docs/protocol.md` with `make_idempotency_key` and emitted `trigger` values.
+- **5 duplicate findings identified and consolidated:** duplicate reports of `ProoflineCLIProvider` malformed-JSON crashes, CLI `TimeoutExpired` batch aborts, and non-app patch path validation.
 
 ## 12. CI and Deployment Evidence
 
 - **Local Packaging & Smoke Verification (VERIFIED):**
   - `python3 aws/deploy.py package --output /tmp/review-bench-stack.json` -> exited `0`.
   - `python3 aws/deploy.py smoke --template /tmp/review-bench-stack.json` -> exited `0`, returning commit `79d03777827b88aa23ee9309ebefab5f9766cd09`, `request_id: "local-smoke"`, `delivered_this_run: 1`, `receipt_at: 101`, `summary: {"delivered": 1, "pending": 0}`.
-- **Local Test Suite (VERIFIED):** `python3 -m pytest -v` -> 11 passed.
-- **GitHub Actions CI (`.github/workflows/check.yml`):** Updated to run both starter packaging/smoke checks and `pytest` + `verify-cases`. Workflow run URL **PENDING** push to private GitHub repo.
+- **Local Test Suite (VERIFIED):** `python3 -m pytest -v` -> 25 passed.
+- **GitHub Actions CI (`.github/workflows/check.yml`):** Configured to run both starter packaging/smoke checks and `pytest` + `verify-cases` (passed on `996e0d2` on `atuljha-tech/ai-review-benchmarks` PR #1).
 - **Live AWS Lambda Deployment (`aws/deploy.py deploy` / `verify` / `delete`):** **PENDING** AWS CLI v2 installation (`aws not found` locally) and user AWS account / OIDC configuration.
 
 ## 13. Limitations & Threats to Validity

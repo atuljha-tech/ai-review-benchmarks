@@ -136,3 +136,54 @@ def test_quota_stop_halts_remaining_cases_for_provider(tmp_path: Path):
     )
     assert summary.quota_halted_providers == ["p_quota"]
     assert prov.calls == ["01", "02"]
+
+
+def test_upsert_attempt_retry_returns_persisted_attempt_id(tmp_path: Path):
+    store = BenchmarkStore(tmp_path / "bench.sqlite")
+    idem = make_idempotency_key("p1", "01", "b", "h", ContextMode.CODE_ONLY, RunKind.PRIMARY, 0)
+    failed = ReviewAttempt(
+        attempt_id="orig-attempt-id",
+        idempotency_key=idem,
+        run_id="run-1",
+        provider="p1",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        base_sha="b",
+        head_sha="h",
+        pr_ref="r#1",
+        trigger="cli",
+        provider_model_or_plan="m",
+        run_kind=RunKind.PRIMARY,
+        repeat_index=0,
+        retry_count=0,
+        started_at="2026-12-01T00:00:00Z",
+        completed_at="2026-12-01T00:00:01Z",
+        status=AttemptStatus.FAILED,
+        error="boom",
+    )
+    saved_first = store.upsert_attempt(failed)
+    assert saved_first.attempt_id == "orig-attempt-id"
+
+    retried = ReviewAttempt(
+        attempt_id="new-unsaved-id",
+        idempotency_key=idem,
+        run_id="run-2",
+        provider="p1",
+        case_id="01",
+        context_mode=ContextMode.CODE_ONLY,
+        base_sha="b",
+        head_sha="h",
+        pr_ref="r#1",
+        trigger="cli",
+        provider_model_or_plan="m",
+        run_kind=RunKind.PRIMARY,
+        repeat_index=0,
+        retry_count=1,
+        started_at="2026-12-01T00:01:00Z",
+        completed_at="2026-12-01T00:01:05Z",
+        status=AttemptStatus.COMPLETED,
+    )
+    saved_second = store.upsert_attempt(retried)
+    assert saved_second.attempt_id == "orig-attempt-id"
+    assert saved_second.status == AttemptStatus.COMPLETED
+    assert store.get_by_idempotency_key(idem).attempt_id == "orig-attempt-id"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 
 from benchmark.models import CaseSpec, ContextMode, IsolatedReviewInput
@@ -15,24 +16,73 @@ APP_ONLY_FILES = (
     "reports.py",
 )
 
+APP_MIGRATION_PATTERN = re.compile(r"^migrations/[0-9]{3}_[A-Za-z0-9_]+\.sql$")
+
 FORBIDDEN_PROMPT_MARKERS = (
     "TRUE_POSITIVE",
     "FALSE_POSITIVE",
     "answer key",
     "docs/protocol.md",
+    "docs/experiment.md",
+    "cases/README.md",
     "expected_defect",
     "grading",
 )
 
 
-def _git(repo_root: Path, *args: str) -> str | None:
+def is_allowed_app_path(path: str) -> bool:
+    """Return True only for app-only files or numbered app SQL migrations."""
+    if not path or "\x00" in path or "\\" in path or path.startswith("/"):
+        return False
+    parts = Path(path).parts
+    if any(p in ("..", ".", "") for p in parts):
+        return False
+    normalized = "/".join(parts)
+    return normalized in APP_ONLY_FILES or bool(APP_MIGRATION_PATTERN.fullmatch(normalized))
+
+
+def _normalize_diff_path(raw: str) -> str:
+    path = raw.strip()
+    if path.startswith('"') and path.endswith('"') and len(path) >= 2:
+        path = path[1:-1]
+    if "\t" in path:
+        path = path.split("\t", 1)[0]
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    return path
+
+
+def extract_patch_paths(diff_text: str) -> list[str]:
+    """Extract all file paths referenced by unified/git diff headers."""
+    paths: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            tokens = line[len("diff --git "):].strip().split()
+            if len(tokens) >= 2:
+                paths.append(_normalize_diff_path(tokens[0]))
+                paths.append(_normalize_diff_path(tokens[1]))
+        elif line.startswith("--- "):
+            p = _normalize_diff_path(line[4:])
+            if p != "/dev/null":
+                paths.append(p)
+        elif line.startswith("+++ "):
+            p = _normalize_diff_path(line[4:])
+            if p != "/dev/null":
+                paths.append(p)
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            p = _normalize_diff_path(line.split(" ", 2)[2])
+            paths.append(p)
+    return paths
+
+
+def _git(repo_root: Path, *args: str, strip: bool = True) -> str | None:
     try:
         out = subprocess.check_output(
             ["git", "-C", str(repo_root), *args],
             stderr=subprocess.DEVNULL,
             text=True,
         )
-        return out.strip()
+        return out.strip() if strip else out
     except (subprocess.CalledProcessError, OSError):
         return None
 
@@ -47,16 +97,28 @@ def resolve_ref_sha(repo_root: Path, *candidates: str) -> str:
 
 def load_base_files(repo_root: Path, base_sha: str | None = None) -> dict[str, str]:
     """Load strictly the app-only baseline files (never benchmark or answer files)."""
+    if base_sha:
+        tree_listing = _git(repo_root, "ls-tree", "-r", "--name-only", base_sha)
+        if tree_listing is None:
+            raise ValueError(f"Unable to inspect baseline commit tree: {base_sha}")
+        for entry in tree_listing.splitlines():
+            if entry and entry not in APP_ONLY_FILES:
+                raise AssertionError(
+                    f"Non-app file present in baseline commit {base_sha}: {entry}"
+                )
+
     files: dict[str, str] = {}
     for rel in APP_ONLY_FILES:
         if base_sha:
-            content = _git(repo_root, "show", f"{base_sha}:{rel}")
+            content = _git(repo_root, "show", f"{base_sha}:{rel}", strip=False)
             if content is not None:
                 files[rel] = content
                 continue
-        # Fallback to working tree app files (reading README from docs/report-service.md if needed)
-        if rel == "README.md" and (repo_root / "docs" / "report-service.md").exists():
-            files[rel] = (repo_root / "docs" / "report-service.md").read_text(encoding="utf-8")
+        # Fallback to working tree app files (never benchmark README.md; use docs/report-service.md)
+        if rel == "README.md":
+            report_readme = repo_root / "docs" / "report-service.md"
+            if report_readme.exists():
+                files[rel] = report_readme.read_text(encoding="utf-8")
         elif (repo_root / rel).exists():
             files[rel] = (repo_root / rel).read_text(encoding="utf-8")
     return files
@@ -66,7 +128,7 @@ def load_cases(repo_root: Path, cases_dir: Path | None = None) -> list[CaseSpec]
     """Load all case directories sorted by ID with pinned Git SHAs when available."""
     root = repo_root.resolve()
     cdir = cases_dir or (root / "cases")
-    base_sha = resolve_ref_sha(root, "pilot/base", "upstream/pilot/base", "origin/pilot/base", "HEAD")
+    base_sha = resolve_ref_sha(root, "pilot/base", "upstream/pilot/base", "origin/pilot/base")
 
     specs: list[CaseSpec] = []
     for entry in sorted(cdir.iterdir()):
@@ -134,7 +196,26 @@ def assert_no_leakage(payload: IsolatedReviewInput) -> None:
     for filename in payload.base_files:
         if filename not in APP_ONLY_FILES:
             raise AssertionError(f"Non-app file leaked into base_files: {filename}")
-    combined = "\n".join([payload.title, payload.body, payload.diff]).lower()
+
+    for line in payload.diff.splitlines():
+        if line.startswith(("new file mode 120000", "deleted file mode 120000", "index ")) and " 120000" in line:
+            raise AssertionError("Symlink entries are forbidden in isolated case patches.")
+        if line == "GIT binary patch":
+            raise AssertionError("Binary patches are forbidden in isolated case patches.")
+
+    for diff_path in extract_patch_paths(payload.diff):
+        if not is_allowed_app_path(diff_path):
+            raise AssertionError(f"Non-app file referenced in patch: {diff_path}")
+
+    fields = [
+        payload.title,
+        payload.body,
+        payload.diff,
+        payload.base_sha,
+        payload.head_sha,
+        *payload.base_files.values(),
+    ]
+    combined = "\n".join(fields).lower()
     for marker in FORBIDDEN_PROMPT_MARKERS:
         if marker.lower() in combined:
             raise AssertionError(f"Forbidden benchmark marker leaked into prompt: {marker}")

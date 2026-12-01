@@ -16,7 +16,12 @@ from benchmark.models import (
     make_idempotency_key,
     utc_now_iso,
 )
-from benchmark.providers.github_pr import extract_findings_from_github_payload
+from benchmark.providers.github_pr import (
+    GITHUB_APP_SPECS,
+    TERMINAL_REVIEW_STATES,
+    extract_findings_from_github_payload,
+    filter_github_items,
+)
 from benchmark.storage import BenchmarkStore
 
 
@@ -39,13 +44,66 @@ def import_github_review_json(
         raise ValueError(f"Unknown case_id: {case_id}")
     case = cases[case_id]
     raw: dict[str, Any] = json.loads(Path(payload_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Exported review JSON must be an object.")
 
-    reviews = raw.get("reviews", [])
-    review_comments = raw.get("review_comments", [])
-    issue_comments = raw.get("issue_comments", [])
+    if raw.get("repo") and raw.get("pr_number") is not None:
+        exported_pr_ref = f"{raw['repo']}#{raw['pr_number']}"
+        if exported_pr_ref != pr_ref:
+            raise ValueError(
+                f"Exported PR '{exported_pr_ref}' does not match requested pr_ref '{pr_ref}'."
+            )
+    pr_meta = raw.get("pr") if isinstance(raw.get("pr"), dict) else {}
+    if pr_meta.get("number") is not None and not pr_ref.endswith(f"#{pr_meta['number']}"):
+        raise ValueError(
+            f"Exported PR #{pr_meta['number']} does not match requested pr_ref '{pr_ref}'."
+        )
+
+    exported_base = raw.get("base_sha") or (pr_meta.get("base") or {}).get("sha")
+    exported_head = raw.get("head_sha") or (pr_meta.get("head") or {}).get("sha")
+    if case.base_sha and exported_base and exported_base != case.base_sha:
+        raise ValueError(
+            f"Exported base_sha '{exported_base}' does not match case {case_id} pinned '{case.base_sha}'."
+        )
+    if case.head_sha and exported_head and exported_head != case.head_sha:
+        raise ValueError(
+            f"Exported head_sha '{exported_head}' does not match case {case_id} pinned '{case.head_sha}'."
+        )
+
+    base_sha = exported_base or case.base_sha or "pilot/base"
+    head_sha = exported_head or case.head_sha or f"case-{case_id}"
+    pinned_head = case.head_sha or (head_sha if head_sha != f"case-{case_id}" else None)
+
+    allowed_logins: set[str] | None = None
+    if provider in GITHUB_APP_SPECS:
+        allowed_logins = {b.lower() for b in GITHUB_APP_SPECS[provider].bot_logins}
+    elif isinstance(raw.get("bot_logins"), list):
+        allowed_logins = {str(b).lower() for b in raw["bot_logins"]}
+
+    raw_reviews = raw.get("reviews", [])
+    raw_rc = raw.get("review_comments", [])
+    raw_ic = raw.get("issue_comments", [])
+
+    reviews = filter_github_items(
+        raw_reviews,
+        allowed_logins=allowed_logins,
+        pinned_head_sha=pinned_head,
+        require_commit_match=bool(pinned_head),
+    )
+    review_comments = filter_github_items(
+        raw_rc,
+        allowed_logins=allowed_logins,
+        pinned_head_sha=pinned_head,
+        require_commit_match=bool(pinned_head),
+    )
+    issue_comments = filter_github_items(
+        raw_ic,
+        allowed_logins=allowed_logins,
+    )
+
     findings = extract_findings_from_github_payload(reviews, review_comments, issue_comments)
 
-    if not findings and raw.get("findings"):
+    if not findings and raw.get("findings") and allowed_logins is None:
         findings = [
             ExtractedFinding(
                 finding_id=f"imp-{i}",
@@ -59,8 +117,12 @@ def import_github_review_json(
             for i, item in enumerate(raw["findings"], start=1)
         ]
 
-    base_sha = raw.get("base_sha") or case.base_sha or "pilot/base"
-    head_sha = raw.get("head_sha") or case.head_sha or f"case-{case_id}"
+    has_terminal_review = any(r.get("state") in TERMINAL_REVIEW_STATES for r in reviews)
+    if not has_terminal_review and not findings:
+        raise ValueError(
+            f"Export '{payload_path}' contains no attributable reviews or findings for provider '{provider}' on case {case_id}."
+        )
+
     idem = make_idempotency_key(
         provider=provider,
         case_id=case_id,

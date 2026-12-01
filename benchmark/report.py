@@ -135,13 +135,13 @@ def generate_reports(
         "",
         "## Provider Scorecards (Explicit Denominators)",
         "",
-        "| Provider | Completed / Scheduled | Err | Quota | Setup | Repeats | TP | FP | FN | Unc | MissCrit | Precision | Recall | F1 | Findings/Rev |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Provider | Completed / Scheduled | Err | Quota | Timeout | Setup | Unattempted | Repeats | TP | FP | FN | Unc | MissCrit | Precision | Recall | F1 | Findings/Rev |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for s in scorecards:
         lines.append(
             f"| {s.provider} | {s.completed_primary}/{s.scheduled_cases} ({_fmt_pct(s.completion_rate)}) "
-            f"| {s.failed} | {s.quota_stopped} | {s.pending_manual_setup} | {s.repeat_runs} "
+            f"| {s.failed} | {s.quota_stopped} | {s.timed_out} | {s.pending_manual_setup} | {s.unattempted} | {s.repeat_runs} "
             f"| {s.tp} | {s.fp} | {s.fn} | {s.uncertain} | {s.missed_critical} "
             f"| {_fmt_num(s.precision)} | {_fmt_num(s.recall)} | {_fmt_num(s.f1)} "
             f"| {_fmt_num(s.findings_per_completed_review)} |"

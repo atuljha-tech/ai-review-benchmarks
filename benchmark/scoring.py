@@ -99,6 +99,17 @@ class ProviderScorecard:
     completed_case_ids: list[str]
 
 
+def select_primary_attempt(attempts: list[ReviewAttempt]) -> ReviewAttempt | None:
+    """Select the canonical primary attempt: first COMPLETED primary if present, else latest primary."""
+    primaries = [a for a in attempts if a.run_kind == RunKind.PRIMARY]
+    if not primaries:
+        return None
+    for a in primaries:
+        if a.status == AttemptStatus.COMPLETED:
+            return a
+    return primaries[-1]
+
+
 def compute_provider_scorecard(
     provider: str,
     context_mode: ContextMode,
@@ -107,16 +118,27 @@ def compute_provider_scorecard(
     judgments: list[FindingJudgment],
 ) -> ProviderScorecard:
     """Compute strict, explicit-denominator metrics for one provider and context condition."""
+    allowed_cases = set(all_case_ids)
     scoped_attempts = [
-        a for a in attempts if a.provider == provider and a.context_mode == context_mode
+        a
+        for a in attempts
+        if a.provider == provider
+        and a.context_mode == context_mode
+        and a.case_id in allowed_cases
     ]
-    primary_by_case: dict[str, ReviewAttempt] = {}
+    attempts_by_case: dict[str, list[ReviewAttempt]] = {}
     repeat_count = 0
     for a in scoped_attempts:
         if a.run_kind == RunKind.REPEAT:
             repeat_count += 1
-        elif a.case_id not in primary_by_case or a.status == AttemptStatus.COMPLETED:
-            primary_by_case[a.case_id] = a
+        else:
+            attempts_by_case.setdefault(a.case_id, []).append(a)
+
+    primary_by_case: dict[str, ReviewAttempt] = {}
+    for cid, case_attempts in attempts_by_case.items():
+        selected = select_primary_attempt(case_attempts)
+        if selected is not None:
+            primary_by_case[cid] = selected
 
     counts = {s: 0 for s in AttemptStatus}
     completed_ids: list[str] = []
@@ -141,6 +163,11 @@ def compute_provider_scorecard(
     ]
 
     tp = sum(1 for j in scoped_judgments if j.label == FindingLabel.TRUE_POSITIVE)
+    tp_expected = sum(
+        1
+        for j in scoped_judgments
+        if j.label == FindingLabel.TRUE_POSITIVE and bool(j.expected_defect_id)
+    )
     fp = sum(1 for j in scoped_judgments if j.label == FindingLabel.FALSE_POSITIVE)
     fn = sum(1 for j in scoped_judgments if j.label == FindingLabel.FALSE_NEGATIVE)
     uncertain = sum(1 for j in scoped_judgments if j.label == FindingLabel.UNCERTAIN)
@@ -153,7 +180,7 @@ def compute_provider_scorecard(
     )
 
     precision = tp / (tp + fp) if (tp + fp) > 0 else None
-    recall = tp / (tp + fn) if (tp + fn) > 0 else None
+    recall = tp_expected / (tp_expected + fn) if (tp_expected + fn) > 0 else None
     f1 = (
         (2 * precision * recall / (precision + recall))
         if (precision is not None and recall is not None and (precision + recall) > 0)
@@ -206,9 +233,9 @@ def build_provider_case_matrix(
                 for a in attempts
                 if a.provider == p and a.case_id == cid and a.context_mode == context_mode
             ]
-            primaries = [a for a in matching if a.run_kind == RunKind.PRIMARY]
+            att = select_primary_attempt(matching)
             repeats = [a for a in matching if a.run_kind == RunKind.REPEAT]
-            if not primaries:
+            if att is None:
                 matrix[p][cid] = {
                     "status": AttemptStatus.UNATTEMPTED.value,
                     "repeats": len(repeats),
@@ -218,7 +245,6 @@ def build_provider_case_matrix(
                     "uncertain": 0,
                 }
                 continue
-            att = primaries[-1]
             cell_j = [j for j in judgments if j.attempt_id == att.attempt_id]
             matrix[p][cid] = {
                 "status": att.status.value,
